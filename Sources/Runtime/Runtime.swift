@@ -22,4 +22,6 @@ public protocol Runtime: Sendable {
 public enum RuntimeError: Error, Equatable, Sendable {
     case unavailable
     case notImplemented
+    case containerNotFound(ContainerID)
+    case duplicateContainer(ContainerID)
 }

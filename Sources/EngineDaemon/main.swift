@@ -1,13 +1,36 @@
 import EngineAPI
+import EngineModel
+import Runtime
+import Darwin
 import Foundation
 
 @main
 struct EngineDaemon {
-    static func main() async throws {
+    static func main() async {
+        do {
+            try await run()
+        } catch {
+            FileHandle.standardError.write(Data("strudel: \(error.localizedDescription)\n".utf8))
+            exit(EXIT_FAILURE)
+        }
+    }
+
+    private static func run() async throws {
+        if CommandLine.arguments.dropFirst().first == "spike" {
+            let arguments = Array(CommandLine.arguments.dropFirst(2))
+            if arguments.contains("--help") || arguments.contains("-h") {
+                print("Usage: strudel spike --kernel PATH [--state-dir PATH]")
+                return
+            }
+            try await runRuntimeSpike(arguments: arguments)
+            return
+        }
+
         let socketPath = commandLineSocketPath()
         if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-h") {
             print("strudel — Docker-compatible engine for Apple Silicon macOS")
             print("Usage: strudel [--socket PATH]")
+            print("       strudel spike --kernel PATH [--state-dir PATH]")
             return
         }
 
@@ -25,5 +48,61 @@ struct EngineDaemon {
 
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/strudel/run/docker.sock")
+    }
+
+    /// M0's intentionally narrow, direct Containerization lifecycle proof.
+    /// This command is separate from the Engine socket because M0 establishes
+    /// the native runtime contract before it is exposed as Docker API behavior.
+    private static func runRuntimeSpike(arguments: [String]) async throws {
+        let kernelPath = try option(named: "--kernel", in: arguments)
+        let stateRoot = optionValue(named: "--state-dir", in: arguments).map(URL.init(fileURLWithPath:))
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/strudel/m0", isDirectory: true)
+
+        let runtime = try await AppleRuntime(
+            kernelURL: URL(fileURLWithPath: kernelPath),
+            stateRoot: stateRoot
+        )
+        let result = try await runtime.run(
+            RuntimeSpecification(
+                containerID: ContainerID("m0-\(UUID().uuidString.lowercased())"),
+                image: ImageReference("docker.io/library/alpine:latest"),
+                command: ["/bin/sh", "-c", "echo hello"]
+            )
+        )
+
+        FileHandle.standardOutput.write(result.stdout)
+        FileHandle.standardError.write(result.stderr)
+        guard result.exitCode == 0 else {
+            throw RuntimeSpikeError.nonZeroExit(result.exitCode)
+        }
+    }
+
+    private static func option(named name: String, in arguments: [String]) throws -> String {
+        guard let value = optionValue(named: name, in: arguments) else {
+            throw RuntimeSpikeError.missingRequiredOption(name)
+        }
+        return value
+    }
+
+    private static func optionValue(named name: String, in arguments: [String]) -> String? {
+        guard let index = arguments.firstIndex(of: name), index + 1 < arguments.count else {
+            return nil
+        }
+        return arguments[index + 1]
+    }
+}
+
+private enum RuntimeSpikeError: Error, LocalizedError {
+    case missingRequiredOption(String)
+    case nonZeroExit(Int32)
+
+    var errorDescription: String? {
+        switch self {
+        case .missingRequiredOption(let option):
+            "strudel spike requires \(option) PATH"
+        case .nonZeroExit(let exitCode):
+            "runtime spike process exited with status \(exitCode)"
+        }
     }
 }
