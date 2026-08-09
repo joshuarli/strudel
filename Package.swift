@@ -1,0 +1,114 @@
+// swift-tools-version: 6.3
+import PackageDescription
+
+let swift6Settings: [SwiftSetting] = [
+    .swiftLanguageMode(.v6),
+    .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
+    .strictMemorySafety(),
+]
+
+let releaseSettings: [SwiftSetting] = [
+    .unsafeFlags(["-whole-module-optimization"], .when(configuration: .release)),
+]
+
+let package = Package(
+    name: "strudel",
+    platforms: [.macOS("26.0")],
+    products: [
+        .library(name: "EngineAPI", targets: ["EngineAPI"]),
+        .library(name: "EngineModel", targets: ["EngineModel"]),
+        .executable(name: "strudel", targets: ["EngineDaemon"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/apple/containerization.git", from: "0.40.2"),
+    ],
+    targets: [
+        .executableTarget(
+            name: "EngineDaemon",
+            dependencies: [
+                "EngineAPI",
+                "EngineModel",
+                "State",
+                "Runtime",
+                "Images",
+                "Networking",
+                "Volumes",
+                "Build",
+            ],
+            path: "Sources/EngineDaemon",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "EngineAPI",
+            dependencies: ["EngineModel", "StrudelSystem"],
+            path: "Sources/EngineAPI",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "EngineModel",
+            path: "Sources/EngineModel",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "Runtime",
+            dependencies: [
+                "EngineModel",
+                .product(name: "Containerization", package: "containerization"),
+            ],
+            path: "Sources/Runtime",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "Images",
+            dependencies: ["EngineModel"],
+            path: "Sources/Images",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "Networking",
+            dependencies: ["EngineModel"],
+            path: "Sources/Networking",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "Volumes",
+            dependencies: ["EngineModel"],
+            path: "Sources/Volumes",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "State",
+            dependencies: ["EngineModel"],
+            path: "Sources/State",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "Build",
+            dependencies: ["EngineModel"],
+            path: "Sources/Build",
+            swiftSettings: swift6Settings + releaseSettings
+        ),
+        .target(
+            name: "StrudelSystem",
+            path: "Sources/StrudelSystem",
+        ),
+        .testTarget(
+            name: "EngineModelTests",
+            dependencies: ["EngineModel"],
+            path: "Tests/EngineModelTests",
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "EngineAPITests",
+            dependencies: ["EngineAPI", "EngineModel"],
+            path: "Tests/EngineAPITests",
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "StateTests",
+            dependencies: ["State", "EngineModel"],
+            path: "Tests/StateTests",
+            swiftSettings: swift6Settings
+        ),
+    ]
+)
