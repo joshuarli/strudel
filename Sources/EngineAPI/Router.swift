@@ -67,10 +67,16 @@ public struct HTTPResponse: Sendable, Equatable {
         self.body = body
     }
 
-    public static func text(status: Int = 200, _ value: String) -> HTTPResponse {
-        HTTPResponse(
+    public static func text(
+        status: Int = 200,
+        _ value: String,
+        headers: [String: String] = [:]
+    ) -> HTTPResponse {
+        var headers = headers
+        headers["Content-Type"] = "text/plain; charset=utf-8"
+        return HTTPResponse(
             statusCode: status,
-            headers: ["Content-Type": "text/plain; charset=utf-8"],
+            headers: headers,
             body: Data(value.utf8)
         )
     }
@@ -134,7 +140,7 @@ public actor Router {
             }
             return await handler(request)
         } catch let error as DockerVersionError {
-            return .json(status: 400, value: DockerError(String(describing: error)))
+            return .json(status: 400, value: DockerError(error.message))
         } catch {
             return .json(status: 500, value: DockerError(String(describing: error)))
         }
@@ -149,23 +155,39 @@ public enum EngineRoutes {
     public static func makeRouter() async -> Router {
         let router = Router()
         await router.register(method: .get, path: "/_ping") { _ in
-            .text("OK")
+            .text("OK", headers: EngineAPIHeaders.compatibility)
+        }
+        await router.register(method: .head, path: "/_ping") { _ in
+            HTTPResponse(statusCode: 200, headers: EngineAPIHeaders.compatibility)
         }
         await router.register(method: .get, path: "/version") { _ in
-            .json(value: [
-                "ApiVersion": DockerAPIVersion.current.description,
-                "MinAPIVersion": DockerAPIVersion.minimum.description,
-                "Version": "0.1.0",
-            ])
+            .json(
+                value: DockerVersionResponse(
+                    apiVersion: DockerAPIVersion.current.description,
+                    minimumAPIVersion: DockerAPIVersion.minimum.description,
+                    version: "0.1.0",
+                    os: "linux",
+                    architecture: "arm64"
+                )
+            )
         }
         await router.register(method: .get, path: "/info") { _ in
-            .json(value: [
-                "Architecture": "arm64",
-                "OSType": "linux",
-                "OperatingSystem": "macOS",
-                "ServerVersion": "0.1.0",
-            ])
+            .json(
+                value: DockerInfoResponse(
+                    architecture: "arm64",
+                    osType: "linux",
+                    operatingSystem: "macOS",
+                    serverVersion: "0.1.0"
+                )
+            )
         }
         return router
     }
+}
+
+private enum EngineAPIHeaders {
+    static let compatibility = [
+        "API-Version": DockerAPIVersion.current.description,
+        "Builder-Version": "2",
+    ]
 }
