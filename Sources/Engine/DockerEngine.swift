@@ -23,6 +23,7 @@ public actor DockerEngine {
     private var healthChecks: [ContainerID: DockerHealthcheck] = [:]
     private var healthStates: [ContainerID: ContainerHealthState] = [:]
     private var healthTasks: [ContainerID: Task<Void, Never>] = [:]
+    private var previousStatistics: [ContainerID: RuntimeStatistics] = [:]
 
     public init(
         images: EngineImageStore,
@@ -376,16 +377,18 @@ public actor DockerEngine {
 
     public func restart(_ identifier: String) async throws {
         let selector = try await selector(for: identifier)
+        let existing = try await containers.inspect(selector)
+        await deactivatePublishedPorts(for: existing.id)
+        healthTasks.removeValue(forKey: existing.id)?.cancel()
         let record = try await containers.restart(selector)
-        healthTasks.removeValue(forKey: record.id)?.cancel()
-        beginHealthcheck(for: record.id)
-        try? await stateStore?.save(record)
         do {
             try await activatePublishedPorts(for: record.id)
         } catch {
             _ = try? await containers.stop(selector)
             throw error
         }
+        beginHealthcheck(for: record.id)
+        try? await stateStore?.save(record)
         await events.publish(EngineEvent(action: .stop, containerID: record.id))
         await events.publish(EngineEvent(action: .start, containerID: record.id))
     }
@@ -409,6 +412,7 @@ public actor DockerEngine {
         healthTasks.removeValue(forKey: record.id)?.cancel()
         healthChecks.removeValue(forKey: record.id)
         healthStates.removeValue(forKey: record.id)
+        previousStatistics.removeValue(forKey: record.id)
         try await containers.remove(selector, force: force)
         if let stateStore {
             try? await stateStore.delete(ContainerRecord.self, for: record.id)
@@ -603,6 +607,43 @@ public actor DockerEngine {
         let selector = try await selector(for: identifier)
         let record = try await containers.inspect(selector)
         return inspection(from: record, health: healthStates[record.id])
+    }
+
+    public func statistics(_ identifier: String) async throws -> DockerContainerStats {
+        let selector = try await selector(for: identifier)
+        let record = try await containers.inspect(selector)
+        let current = try await containers.statistics(for: selector)
+        let previous = previousStatistics[record.id]
+        previousStatistics[record.id] = current
+        return Self.dockerStatistics(current: current, previous: previous)
+    }
+
+    public func streamStatistics(
+        _ identifier: String,
+        stream: Bool,
+        connection: HTTPConnection
+    ) async -> HTTPResponse? {
+        guard stream else {
+            do {
+                return .json(value: try await statistics(identifier))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+
+        do {
+            try connection.write(Data(Self.statsResponseHeader.utf8))
+            while !Task.isCancelled {
+                let body = try JSONEncoder().encode(try await statistics(identifier))
+                try connection.write(Self.chunk(body))
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        } catch is CancellationError {
+            // The client closed a long-lived stats stream.
+        } catch {
+            // The streaming response has already been acknowledged.
+        }
+        return nil
     }
 
     public func list(includeStopped: Bool) async -> [DockerContainerSummary] {
@@ -886,6 +927,85 @@ public actor DockerEngine {
         }
     }
 
+    private static func dockerStatistics(
+        current: RuntimeStatistics,
+        previous: RuntimeStatistics?
+    ) -> DockerContainerStats {
+        let now = format(Date())
+        let memory = current.memory.map {
+            DockerMemoryStats(
+                usage: $0.usageBytes,
+                maxUsage: $0.usageBytes,
+                limit: $0.limitBytes,
+                stats: DockerMemoryCounters(cache: $0.cacheBytes)
+            )
+        } ?? DockerMemoryStats(
+            usage: 0,
+            maxUsage: 0,
+            limit: 0,
+            stats: DockerMemoryCounters(cache: 0)
+        )
+        let blockIO = current.blockIO.map {
+            DockerBlockIOStats(
+                readBytes: $0.readBytes,
+                writeBytes: $0.writeBytes,
+                readOperations: $0.readOperations,
+                writeOperations: $0.writeOperations
+            )
+        } ?? DockerBlockIOStats(readBytes: 0, writeBytes: 0, readOperations: 0, writeOperations: 0)
+        let networks = Dictionary(uniqueKeysWithValues: current.networks.map {
+            (
+                $0.interface,
+                DockerNetworkStats(
+                    receivedBytes: $0.receivedBytes,
+                    receivedPackets: $0.receivedPackets,
+                    receivedErrors: $0.receivedErrors,
+                    transmittedBytes: $0.transmittedBytes,
+                    transmittedPackets: $0.transmittedPackets,
+                    transmittedErrors: $0.transmittedErrors
+                )
+            )
+        })
+        let pids = current.process.map {
+            DockerPidsStats(current: $0.current, limit: $0.limit)
+        } ?? DockerPidsStats(current: 0, limit: 0)
+        return DockerContainerStats(
+            read: now,
+            preread: now,
+            pidsStats: pids,
+            blockIOStats: blockIO,
+            cpuStats: cpuStatistics(current.cpu),
+            preCPUStats: cpuStatistics(previous?.cpu),
+            memoryStats: memory,
+            networks: networks
+        )
+    }
+
+    private static func cpuStatistics(_ cpu: RuntimeCPUStatistics?) -> DockerCPUStats {
+        guard let cpu else {
+            return DockerCPUStats(
+                usage: DockerCPUUsage(totalUsage: 0, userUsage: 0, systemUsage: 0),
+                systemCPUUsage: 0,
+                onlineCPUs: 1,
+                throttling: DockerCPUThrottling(periods: 0, throttledPeriods: 0, throttledTime: 0)
+            )
+        }
+        return DockerCPUStats(
+            usage: DockerCPUUsage(
+                totalUsage: cpu.usageUsec.multipliedReportingOverflow(by: 1_000).partialValue,
+                userUsage: cpu.userUsec.multipliedReportingOverflow(by: 1_000).partialValue,
+                systemUsage: cpu.systemUsec.multipliedReportingOverflow(by: 1_000).partialValue
+            ),
+            systemCPUUsage: 0,
+            onlineCPUs: 1,
+            throttling: DockerCPUThrottling(
+                periods: cpu.throttlingPeriods,
+                throttledPeriods: cpu.throttledPeriods,
+                throttledTime: cpu.throttledTimeUsec.multipliedReportingOverflow(by: 1_000).partialValue
+            )
+        )
+    }
+
     private static func apply(tag: String?, to reference: String) -> String {
         guard let tag, !tag.isEmpty, !reference.contains("@"), !reference.lastPathComponentContainsTag else {
             return reference
@@ -904,6 +1024,10 @@ public actor DockerEngine {
         "Connection: close\r\n\r\n"
     private static let logsResponseHeader = "HTTP/1.1 200 OK\r\n" +
         "Content-Type: application/vnd.docker.multiplexed-stream\r\n" +
+        "Transfer-Encoding: chunked\r\n" +
+        "Connection: close\r\n\r\n"
+    private static let statsResponseHeader = "HTTP/1.1 200 OK\r\n" +
+        "Content-Type: application/json\r\n" +
         "Transfer-Encoding: chunked\r\n" +
         "Connection: close\r\n\r\n"
 
@@ -1310,6 +1434,15 @@ public enum DockerEngineRoutes {
             } catch {
                 return dockerResponse(for: error)
             }
+        }
+        await router.registerStreaming(method: .get, path: "/containers/{id}/stats") { request, connection in
+            await engine.streamStatistics(
+                request.pathParameters["id"]!,
+                stream: request.queryValue(named: "stream").map {
+                    $0 == "1" || $0.caseInsensitiveCompare("true") == .orderedSame
+                } ?? true,
+                connection: connection
+            )
         }
         await router.register(method: .get, path: "/containers/json") { request in
             .json(value: await engine.list(includeStopped: request.boolQueryValue(named: "all")))

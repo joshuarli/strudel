@@ -75,6 +75,97 @@ public struct ContainerIOConfiguration: Codable, Equatable, Sendable {
     }
 }
 
+/// The user-visible portion of a container's native runtime specification.
+/// It is persisted with the Engine record so a daemon restart can prepare the
+/// same guest again instead of retaining an identity that cannot be started.
+public struct ContainerMount: Codable, Equatable, Sendable {
+    public let sourcePath: String
+    public let destinationPath: String
+    public let readOnly: Bool
+
+    public init(sourcePath: String, destinationPath: String, readOnly: Bool = false) throws {
+        guard sourcePath.hasPrefix("/"), !sourcePath.contains("\0") else {
+            throw ContainerMountError.invalidSource
+        }
+        guard destinationPath.hasPrefix("/"), !destinationPath.contains("\0"),
+              !destinationPath.split(separator: "/").contains("..") else {
+            throw ContainerMountError.invalidDestination
+        }
+        self.sourcePath = sourcePath
+        self.destinationPath = destinationPath
+        self.readOnly = readOnly
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            sourcePath: values.decode(String.self, forKey: .sourcePath),
+            destinationPath: values.decode(String.self, forKey: .destinationPath),
+            readOnly: values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sourcePath
+        case destinationPath
+        case readOnly
+    }
+}
+
+public enum ContainerMountError: Error, Equatable, Sendable {
+    case invalidSource
+    case invalidDestination
+}
+
+/// Configuration required to reconstruct a container's native process after
+/// the daemon has been restarted. Network membership remains owned by the
+/// Engine's persisted NetworkRecord; this value only describes the guest.
+public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
+    public let networking: Bool
+    public let environment: [String]?
+    public let workingDirectory: String?
+    public let user: String?
+    public let hostname: String?
+    public let mounts: [ContainerMount]
+
+    public init(
+        networking: Bool = true,
+        environment: [String]? = nil,
+        workingDirectory: String? = nil,
+        user: String? = nil,
+        hostname: String? = nil,
+        mounts: [ContainerMount] = []
+    ) {
+        self.networking = networking
+        self.environment = environment
+        self.workingDirectory = workingDirectory
+        self.user = user
+        self.hostname = hostname
+        self.mounts = mounts
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            networking: try values.decodeIfPresent(Bool.self, forKey: .networking) ?? true,
+            environment: try values.decodeIfPresent([String].self, forKey: .environment),
+            workingDirectory: try values.decodeIfPresent(String.self, forKey: .workingDirectory),
+            user: try values.decodeIfPresent(String.self, forKey: .user),
+            hostname: try values.decodeIfPresent(String.self, forKey: .hostname),
+            mounts: try values.decodeIfPresent([ContainerMount].self, forKey: .mounts) ?? []
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case networking
+        case environment
+        case workingDirectory
+        case user
+        case hostname
+        case mounts
+    }
+}
+
 public enum ContainerStateTransitionError: Error, Equatable, Sendable {
     case cannotStart(ContainerLifecycleState)
     case cannotExit(ContainerLifecycleState)
@@ -90,6 +181,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
     public let image: ImageReference
     public let command: [String]
     public let io: ContainerIOConfiguration
+    public let runtimeConfiguration: ContainerRuntimeConfiguration
     public var state: ContainerLifecycleState
     public let createdAt: Date
     public private(set) var startedAt: Date?
@@ -102,6 +194,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         image: ImageReference,
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
+        runtimeConfiguration: ContainerRuntimeConfiguration = ContainerRuntimeConfiguration(),
         state: ContainerLifecycleState = .created,
         createdAt: Date = .now,
         startedAt: Date? = nil,
@@ -116,6 +209,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         self.image = image
         self.command = command
         self.io = io
+        self.runtimeConfiguration = runtimeConfiguration
         self.state = state
         self.createdAt = createdAt
         self.startedAt = startedAt
@@ -185,6 +279,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         case image
         case command
         case io
+        case runtimeConfiguration
         case state
         case createdAt
         case startedAt
@@ -200,6 +295,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
             image: values.decode(ImageReference.self, forKey: .image),
             command: values.decode([String].self, forKey: .command),
             io: try values.decodeIfPresent(ContainerIOConfiguration.self, forKey: .io) ?? ContainerIOConfiguration(),
+            runtimeConfiguration: try values.decodeIfPresent(ContainerRuntimeConfiguration.self, forKey: .runtimeConfiguration) ?? ContainerRuntimeConfiguration(),
             state: values.decode(ContainerLifecycleState.self, forKey: .state),
             createdAt: values.decode(Date.self, forKey: .createdAt),
             startedAt: values.decodeIfPresent(Date.self, forKey: .startedAt),

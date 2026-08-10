@@ -415,6 +415,238 @@ public struct DockerContainerConfig: Encodable, Sendable {
     }
 }
 
+/// The stable subset of Docker's stats wire contract backed by native
+/// Containerization counters. Zero-valued fields are intentional: Docker
+/// clients expect the surrounding schema even when a guest omits a category.
+public struct DockerContainerStats: Encodable, Sendable, Equatable {
+    public let read: String
+    public let preread: String
+    public let pidsStats: DockerPidsStats
+    public let blockIOStats: DockerBlockIOStats
+    public let cpuStats: DockerCPUStats
+    public let preCPUStats: DockerCPUStats
+    public let memoryStats: DockerMemoryStats
+    public let networks: [String: DockerNetworkStats]
+
+    public init(
+        read: String,
+        preread: String,
+        pidsStats: DockerPidsStats,
+        blockIOStats: DockerBlockIOStats,
+        cpuStats: DockerCPUStats,
+        preCPUStats: DockerCPUStats,
+        memoryStats: DockerMemoryStats,
+        networks: [String: DockerNetworkStats]
+    ) {
+        self.read = read
+        self.preread = preread
+        self.pidsStats = pidsStats
+        self.blockIOStats = blockIOStats
+        self.cpuStats = cpuStats
+        self.preCPUStats = preCPUStats
+        self.memoryStats = memoryStats
+        self.networks = networks
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case read = "read"
+        case preread = "preread"
+        case pidsStats = "pids_stats"
+        case blockIOStats = "blkio_stats"
+        case cpuStats = "cpu_stats"
+        case preCPUStats = "precpu_stats"
+        case memoryStats = "memory_stats"
+        case networks = "networks"
+    }
+}
+
+public struct DockerPidsStats: Encodable, Sendable, Equatable {
+    public let current: UInt64
+    public let limit: UInt64
+
+    public init(current: UInt64, limit: UInt64) {
+        self.current = current
+        self.limit = limit
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case current = "current"
+        case limit = "limit"
+    }
+}
+
+public struct DockerBlockIOStats: Encodable, Sendable, Equatable {
+    public let readBytes: UInt64
+    public let writeBytes: UInt64
+    public let readOperations: UInt64
+    public let writeOperations: UInt64
+
+    public init(readBytes: UInt64, writeBytes: UInt64, readOperations: UInt64, writeOperations: UInt64) {
+        self.readBytes = readBytes
+        self.writeBytes = writeBytes
+        self.readOperations = readOperations
+        self.writeOperations = writeOperations
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case ioServiceBytesRecursive = "io_service_bytes_recursive"
+        case ioServicedRecursive = "io_serviced_recursive"
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(
+            [
+                DockerBlockIOOperation(operation: "Read", value: readBytes),
+                DockerBlockIOOperation(operation: "Write", value: writeBytes),
+            ],
+            forKey: .ioServiceBytesRecursive
+        )
+        try values.encode(
+            [
+                DockerBlockIOOperation(operation: "Read", value: readOperations),
+                DockerBlockIOOperation(operation: "Write", value: writeOperations),
+            ],
+            forKey: .ioServicedRecursive
+        )
+    }
+}
+
+private struct DockerBlockIOOperation: Encodable, Sendable {
+    let operation: String
+    let value: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case operation = "op"
+        case value = "value"
+    }
+}
+
+public struct DockerCPUStats: Encodable, Sendable, Equatable {
+    public let usage: DockerCPUUsage
+    public let systemCPUUsage: UInt64
+    public let onlineCPUs: UInt32
+    public let throttling: DockerCPUThrottling
+
+    public init(
+        usage: DockerCPUUsage,
+        systemCPUUsage: UInt64,
+        onlineCPUs: UInt32,
+        throttling: DockerCPUThrottling
+    ) {
+        self.usage = usage
+        self.systemCPUUsage = systemCPUUsage
+        self.onlineCPUs = onlineCPUs
+        self.throttling = throttling
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case usage = "cpu_usage"
+        case systemCPUUsage = "system_cpu_usage"
+        case onlineCPUs = "online_cpus"
+        case throttling = "throttling_data"
+    }
+}
+
+public struct DockerCPUUsage: Encodable, Sendable, Equatable {
+    public let totalUsage: UInt64
+    public let userUsage: UInt64
+    public let systemUsage: UInt64
+
+    public init(totalUsage: UInt64, userUsage: UInt64, systemUsage: UInt64) {
+        self.totalUsage = totalUsage
+        self.userUsage = userUsage
+        self.systemUsage = systemUsage
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case totalUsage = "total_usage"
+        case userUsage = "usage_in_usermode"
+        case systemUsage = "usage_in_kernelmode"
+    }
+}
+
+public struct DockerCPUThrottling: Encodable, Sendable, Equatable {
+    public let periods: UInt64
+    public let throttledPeriods: UInt64
+    public let throttledTime: UInt64
+
+    public init(periods: UInt64, throttledPeriods: UInt64, throttledTime: UInt64) {
+        self.periods = periods
+        self.throttledPeriods = throttledPeriods
+        self.throttledTime = throttledTime
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case periods
+        case throttledPeriods = "throttled_periods"
+        case throttledTime = "throttled_time"
+    }
+}
+
+public struct DockerMemoryStats: Encodable, Sendable, Equatable {
+    public let usage: UInt64
+    public let maxUsage: UInt64
+    public let limit: UInt64
+    public let stats: DockerMemoryCounters
+
+    public init(usage: UInt64, maxUsage: UInt64, limit: UInt64, stats: DockerMemoryCounters) {
+        self.usage = usage
+        self.maxUsage = maxUsage
+        self.limit = limit
+        self.stats = stats
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case usage
+        case maxUsage = "max_usage"
+        case limit
+        case stats
+    }
+}
+
+public struct DockerMemoryCounters: Encodable, Sendable, Equatable {
+    public let cache: UInt64
+
+    public init(cache: UInt64) { self.cache = cache }
+
+    enum CodingKeys: String, CodingKey { case cache }
+}
+
+public struct DockerNetworkStats: Encodable, Sendable, Equatable {
+    public let receivedBytes: UInt64
+    public let receivedPackets: UInt64
+    public let receivedErrors: UInt64
+    public let transmittedBytes: UInt64
+    public let transmittedPackets: UInt64
+    public let transmittedErrors: UInt64
+
+    public init(
+        receivedBytes: UInt64,
+        receivedPackets: UInt64,
+        receivedErrors: UInt64,
+        transmittedBytes: UInt64,
+        transmittedPackets: UInt64,
+        transmittedErrors: UInt64
+    ) {
+        self.receivedBytes = receivedBytes
+        self.receivedPackets = receivedPackets
+        self.receivedErrors = receivedErrors
+        self.transmittedBytes = transmittedBytes
+        self.transmittedPackets = transmittedPackets
+        self.transmittedErrors = transmittedErrors
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case receivedBytes = "rx_bytes"
+        case receivedPackets = "rx_packets"
+        case receivedErrors = "rx_errors"
+        case transmittedBytes = "tx_bytes"
+        case transmittedPackets = "tx_packets"
+        case transmittedErrors = "tx_errors"
+    }
+}
+
 public struct DockerImagePullProgress: Encodable, Sendable {
     public let status: String
     public let id: String

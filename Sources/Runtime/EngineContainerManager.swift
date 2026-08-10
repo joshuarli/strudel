@@ -10,6 +10,7 @@ public actor EngineContainerManager {
     private let runtime: any Runtime
     private var records: [ContainerID: ContainerRecord] = [:]
     private var specifications: [ContainerID: RuntimeSpecification] = [:]
+    private var prepared: Set<ContainerID> = []
     private var identifiersByName: [ContainerName: ContainerID] = [:]
     private var exitObservers: [ContainerID: Task<Void, Never>] = [:]
     private var completedOutput: [ContainerID: ProcessOutput] = [:]
@@ -41,23 +42,52 @@ public actor EngineContainerManager {
             throw EngineContainerManagerError.duplicateName(name)
         }
 
-        let record = try ContainerRecord(id: id, name: name, image: image, command: command, io: io)
-        let specification = RuntimeSpecification(
-                containerID: id,
-                image: image,
-                command: command,
-                io: io,
-                networking: networking,
-                hostEntries: hostEntries,
-                environment: environment,
-                workingDirectory: workingDirectory,
-                user: user,
-                hostname: hostname,
-                mounts: mounts
+        let persistedMounts = try mounts.map {
+            try ContainerMount(
+                sourcePath: $0.source.path,
+                destinationPath: $0.destination,
+                readOnly: $0.readOnly
             )
+        }
+        let runtimeConfiguration = ContainerRuntimeConfiguration(
+            networking: networking,
+            environment: environment,
+            workingDirectory: workingDirectory,
+            user: user,
+            hostname: hostname,
+            mounts: persistedMounts
+        )
+        let record = try ContainerRecord(
+            id: id,
+            name: name,
+            image: image,
+            command: command,
+            io: io,
+            runtimeConfiguration: runtimeConfiguration
+        )
+        let specification = RuntimeSpecification(
+            containerID: id,
+            image: image,
+            command: command,
+            io: io,
+            networking: networking,
+            hostEntries: hostEntries,
+            environment: runtimeConfiguration.environment,
+            workingDirectory: runtimeConfiguration.workingDirectory,
+            user: runtimeConfiguration.user,
+            hostname: runtimeConfiguration.hostname,
+            mounts: runtimeConfiguration.mounts.map {
+                RuntimeMount(
+                    source: URL(fileURLWithPath: $0.sourcePath),
+                    destination: $0.destinationPath,
+                    readOnly: $0.readOnly
+                )
+            }
+        )
         try await runtime.prepare(specification)
         records[id] = record
         specifications[id] = specification
+        prepared.insert(id)
         identifiersByName[name] = id
         return record
     }
@@ -66,7 +96,7 @@ public actor EngineContainerManager {
     /// reconstructed until a future runtime preparation. A process observed
     /// as running when the daemon died is conservatively marked dead rather
     /// than reported as alive without a guest behind it.
-    public func restore(_ input: ContainerRecord) throws {
+    public func restore(_ input: ContainerRecord) async throws {
         guard records[input.id] == nil else {
             throw EngineContainerManagerError.duplicateID(input.id)
         }
@@ -77,12 +107,43 @@ public actor EngineContainerManager {
         if record.state == .running || record.state == .paused {
             try record.markDead()
         }
+        let specification = RuntimeSpecification(
+            containerID: record.id,
+            image: record.image,
+            command: record.command,
+            io: record.io,
+            networking: record.runtimeConfiguration.networking,
+            environment: record.runtimeConfiguration.environment,
+            workingDirectory: record.runtimeConfiguration.workingDirectory,
+            user: record.runtimeConfiguration.user,
+            hostname: record.runtimeConfiguration.hostname,
+            mounts: record.runtimeConfiguration.mounts.map {
+                RuntimeMount(
+                    source: URL(fileURLWithPath: $0.sourcePath),
+                    destination: $0.destinationPath,
+                    readOnly: $0.readOnly
+                )
+            }
+        )
         records[record.id] = record
+        specifications[record.id] = specification
         identifiersByName[record.name] = record.id
+        guard record.state == .created || record.state == .exited else { return }
+        do {
+            try await runtime.prepare(specification)
+            prepared.insert(record.id)
+        } catch {
+            // Recovery keeps durable metadata even if the native guest or
+            // image is temporarily unavailable. Starting retries preparation.
+        }
     }
 
     public func networkEndpoint(for selector: ContainerSelector) async throws -> RuntimeNetworkEndpoint? {
         try await runtime.networkEndpoint(for: resolve(selector))
+    }
+
+    public func statistics(for selector: ContainerSelector) async throws -> RuntimeStatistics {
+        try await runtime.statistics(for: resolve(selector))
     }
 
     public func start(_ selector: ContainerSelector) async throws -> ContainerRecord {
@@ -91,6 +152,10 @@ public actor EngineContainerManager {
             throw EngineContainerManagerError.notFound(selector)
         }
 
+        if !prepared.contains(id), let specification = specifications[id] {
+            try await runtime.prepare(specification)
+            prepared.insert(id)
+        }
         try await runtime.start(id)
         do {
             try record.markRunning()
@@ -110,6 +175,10 @@ public actor EngineContainerManager {
         let id = try resolve(selector)
         guard var record = records[id], specifications[id] != nil else {
             throw EngineContainerManagerError.notFound(selector)
+        }
+        exitObservers.removeValue(forKey: id)?.cancel()
+        if record.state == .running {
+            try record.markExited(code: 0)
         }
         try await runtime.restart(id)
         try record.markRunning()
@@ -166,6 +235,7 @@ public actor EngineContainerManager {
         }
         records.removeValue(forKey: id)
         specifications.removeValue(forKey: id)
+        prepared.remove(id)
         identifiersByName.removeValue(forKey: record.name)
     }
 

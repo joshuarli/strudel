@@ -355,6 +355,59 @@ public actor AppleRuntime: Runtime {
         return networkEndpoints[containerID]
     }
 
+    public func statistics(for containerID: ContainerID) async throws -> RuntimeStatistics {
+        guard let container = containers[containerID], running.contains(containerID) else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        let statistics = try await container.statistics()
+        let process = statistics.process.map {
+            RuntimeProcessStatistics(current: $0.current, limit: $0.limit)
+        }
+        let memory = statistics.memory.map {
+            RuntimeMemoryStatistics(
+                usageBytes: $0.usageBytes,
+                limitBytes: $0.limitBytes,
+                cacheBytes: $0.cacheBytes
+            )
+        }
+        let cpu = statistics.cpu.map {
+            RuntimeCPUStatistics(
+                usageUsec: $0.usageUsec,
+                userUsec: $0.userUsec,
+                systemUsec: $0.systemUsec,
+                throttlingPeriods: $0.throttlingPeriods,
+                throttledPeriods: $0.throttledPeriods,
+                throttledTimeUsec: $0.throttledTimeUsec
+            )
+        }
+        let blockIO: RuntimeBlockIOStatistics? = statistics.blockIO.map { blockIO in
+            RuntimeBlockIOStatistics(
+                readBytes: blockIO.devices.reduce(0) { $0 + $1.readBytes },
+                writeBytes: blockIO.devices.reduce(0) { $0 + $1.writeBytes },
+                readOperations: blockIO.devices.reduce(0) { $0 + $1.readOperations },
+                writeOperations: blockIO.devices.reduce(0) { $0 + $1.writeOperations }
+            )
+        }
+        let networks = statistics.networks?.map {
+            RuntimeNetworkStatistics(
+                interface: $0.interface,
+                receivedPackets: $0.receivedPackets,
+                transmittedPackets: $0.transmittedPackets,
+                receivedBytes: $0.receivedBytes,
+                transmittedBytes: $0.transmittedBytes,
+                receivedErrors: $0.receivedErrors,
+                transmittedErrors: $0.transmittedErrors
+            )
+        } ?? []
+        return RuntimeStatistics(
+            process: process,
+            memory: memory,
+            cpu: cpu,
+            blockIO: blockIO,
+            networks: networks
+        )
+    }
+
     /// Runs a process to completion, returns its captured output, and removes
     /// all VM/runtime files even if creating or starting the process fails.
     public func run(_ specification: RuntimeSpecification) async throws -> ProcessOutput {

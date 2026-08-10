@@ -57,6 +57,34 @@ func containerManagerResolvesAnUnambiguousIDPrefix() async throws {
     #expect(try await manager.selector(matching: "abc") == .id(id))
 }
 
+@Test
+func containerManagerRestoresAStoppedSpecificationAndPreparesItBeforeStart() async throws {
+    let runtime = TestRuntime(exitCode: 0)
+    let manager = EngineContainerManager(runtime: runtime)
+    var record = try ContainerRecord(
+        id: ContainerID("container-1"),
+        name: ContainerName("hello"),
+        image: ImageReference("alpine"),
+        command: ["echo", "hello"],
+        runtimeConfiguration: ContainerRuntimeConfiguration(
+            networking: false,
+            environment: ["MODE=test"],
+            workingDirectory: "/work",
+            user: "1000",
+            hostname: "hello",
+            mounts: [try ContainerMount(sourcePath: "/tmp", destinationPath: "/work")]
+        ),
+        state: .created
+    )
+    try record.markRunning()
+    try record.markExited(code: 0)
+
+    try await manager.restore(record)
+    _ = try await manager.start(.id(record.id))
+
+    #expect(await runtime.operations == [.prepare, .start])
+}
+
 private func eventually(
     attempts: Int = 50,
     _ condition: @escaping @Sendable () async throws -> Bool

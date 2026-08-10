@@ -76,6 +76,120 @@ public struct RuntimeNetworkEndpoint: Sendable, Equatable {
     }
 }
 
+/// Native counters exposed through Docker's `/containers/{id}/stats` route.
+/// The model deliberately follows counter meaning rather than Containerization
+/// implementation types, keeping the Engine/runtime boundary stable.
+public struct RuntimeStatistics: Sendable, Equatable {
+    public let process: RuntimeProcessStatistics?
+    public let memory: RuntimeMemoryStatistics?
+    public let cpu: RuntimeCPUStatistics?
+    public let blockIO: RuntimeBlockIOStatistics?
+    public let networks: [RuntimeNetworkStatistics]
+
+    public init(
+        process: RuntimeProcessStatistics? = nil,
+        memory: RuntimeMemoryStatistics? = nil,
+        cpu: RuntimeCPUStatistics? = nil,
+        blockIO: RuntimeBlockIOStatistics? = nil,
+        networks: [RuntimeNetworkStatistics] = []
+    ) {
+        self.process = process
+        self.memory = memory
+        self.cpu = cpu
+        self.blockIO = blockIO
+        self.networks = networks
+    }
+}
+
+public struct RuntimeProcessStatistics: Sendable, Equatable {
+    public let current: UInt64
+    public let limit: UInt64
+
+    public init(current: UInt64, limit: UInt64) {
+        self.current = current
+        self.limit = limit
+    }
+}
+
+public struct RuntimeMemoryStatistics: Sendable, Equatable {
+    public let usageBytes: UInt64
+    public let limitBytes: UInt64
+    public let cacheBytes: UInt64
+
+    public init(usageBytes: UInt64, limitBytes: UInt64, cacheBytes: UInt64) {
+        self.usageBytes = usageBytes
+        self.limitBytes = limitBytes
+        self.cacheBytes = cacheBytes
+    }
+}
+
+public struct RuntimeCPUStatistics: Sendable, Equatable {
+    public let usageUsec: UInt64
+    public let userUsec: UInt64
+    public let systemUsec: UInt64
+    public let throttlingPeriods: UInt64
+    public let throttledPeriods: UInt64
+    public let throttledTimeUsec: UInt64
+
+    public init(
+        usageUsec: UInt64,
+        userUsec: UInt64,
+        systemUsec: UInt64,
+        throttlingPeriods: UInt64,
+        throttledPeriods: UInt64,
+        throttledTimeUsec: UInt64
+    ) {
+        self.usageUsec = usageUsec
+        self.userUsec = userUsec
+        self.systemUsec = systemUsec
+        self.throttlingPeriods = throttlingPeriods
+        self.throttledPeriods = throttledPeriods
+        self.throttledTimeUsec = throttledTimeUsec
+    }
+}
+
+public struct RuntimeBlockIOStatistics: Sendable, Equatable {
+    public let readBytes: UInt64
+    public let writeBytes: UInt64
+    public let readOperations: UInt64
+    public let writeOperations: UInt64
+
+    public init(readBytes: UInt64, writeBytes: UInt64, readOperations: UInt64, writeOperations: UInt64) {
+        self.readBytes = readBytes
+        self.writeBytes = writeBytes
+        self.readOperations = readOperations
+        self.writeOperations = writeOperations
+    }
+}
+
+public struct RuntimeNetworkStatistics: Sendable, Equatable {
+    public let interface: String
+    public let receivedPackets: UInt64
+    public let transmittedPackets: UInt64
+    public let receivedBytes: UInt64
+    public let transmittedBytes: UInt64
+    public let receivedErrors: UInt64
+    public let transmittedErrors: UInt64
+
+    public init(
+        interface: String,
+        receivedPackets: UInt64,
+        transmittedPackets: UInt64,
+        receivedBytes: UInt64,
+        transmittedBytes: UInt64,
+        receivedErrors: UInt64,
+        transmittedErrors: UInt64
+    ) {
+        self.interface = interface
+        self.receivedPackets = receivedPackets
+        self.transmittedPackets = transmittedPackets
+        self.receivedBytes = receivedBytes
+        self.transmittedBytes = transmittedBytes
+        self.receivedErrors = receivedErrors
+        self.transmittedErrors = transmittedErrors
+    }
+}
+
 public struct RuntimeExecSpecification: Sendable, Equatable {
     public let id: ExecID
     public let containerID: ContainerID
@@ -117,6 +231,7 @@ public protocol Runtime: Sendable {
     func stop(_ containerID: ContainerID) async throws
     func destroy(_ containerID: ContainerID) async throws
     func networkEndpoint(for containerID: ContainerID) async throws -> RuntimeNetworkEndpoint?
+    func statistics(for containerID: ContainerID) async throws -> RuntimeStatistics
 }
 
 public extension Runtime {
@@ -128,6 +243,11 @@ public extension Runtime {
     func networkEndpoint(for containerID: ContainerID) async throws -> RuntimeNetworkEndpoint? {
         _ = containerID
         return nil
+    }
+
+    func statistics(for containerID: ContainerID) async throws -> RuntimeStatistics {
+        _ = containerID
+        throw RuntimeError.notImplemented
     }
 }
 
