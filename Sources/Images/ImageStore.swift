@@ -77,6 +77,18 @@ public actor EngineImageStore {
             )
         }
     }
+
+    public func configuration(for reference: ImageReference) async throws -> EngineImageConfiguration {
+        let image = try await nativeStore.get(reference: reference.canonicalDockerReference().rawValue)
+        let config = try await image.config(for: .current).config
+        return EngineImageConfiguration(
+            entrypoint: config?.entrypoint ?? [],
+            command: config?.cmd ?? [],
+            environment: config?.env ?? [],
+            workingDirectory: config?.workingDir,
+            user: config?.user
+        )
+    }
 }
 
 public struct EngineImageMetadata: Sendable, Equatable {
@@ -90,5 +102,27 @@ public struct EngineImageMetadata: Sendable, Equatable {
         self.mediaType = mediaType
         self.descriptorSize = descriptorSize
         self.layerDigests = layerDigests
+    }
+}
+
+public struct EngineImageConfiguration: Sendable, Equatable {
+    public let entrypoint: [String]
+    public let command: [String]
+    public let environment: [String]
+    public let workingDirectory: String?
+    public let user: String?
+
+    public init(
+        entrypoint: [String],
+        command: [String],
+        environment: [String],
+        workingDirectory: String?,
+        user: String?
+    ) {
+        self.entrypoint = entrypoint
+        self.command = command
+        self.environment = environment
+        self.workingDirectory = workingDirectory
+        self.user = user
     }
 }

@@ -1,5 +1,6 @@
 import Containerization
 import ContainerizationExtras
+import ContainerizationOCI
 import ContainerizationOS
 import EngineModel
 import Foundation
@@ -19,6 +20,7 @@ public actor AppleRuntime: Runtime {
     private var running: Set<ContainerID> = []
     private var execs: [ExecID: PreparedExec] = [:]
     private var networkEndpoints: [ContainerID: RuntimeNetworkEndpoint] = [:]
+    private var specifications: [ContainerID: RuntimeSpecification] = [:]
 
     /// Creates a runtime backed directly by Containerization's VM APIs.
     ///
@@ -92,11 +94,37 @@ public actor AppleRuntime: Runtime {
                 config.cpus = 1
                 config.memoryInBytes = 512 * 1_024 * 1_024
                 config.process.arguments = specification.command
-                config.process.workingDirectory = "/"
+                if let workingDirectory = specification.workingDirectory {
+                    config.process.workingDirectory = workingDirectory
+                }
+                if let environment = specification.environment {
+                    config.process.environmentVariables = Self.mergedEnvironment(
+                        base: config.process.environmentVariables,
+                        overrides: environment
+                    )
+                }
+                if let user = specification.user {
+                    if let numericUser = UInt32(user) {
+                        config.process.user.uid = numericUser
+                        config.process.user.gid = numericUser
+                    } else {
+                        config.process.user.username = user
+                    }
+                }
                 config.process.terminal = specification.io.terminal
                 config.process.stdin = inputRelay
                 config.process.stdout = outputCapture.stdout
                 config.process.stderr = specification.io.terminal ? nil : outputCapture.stderr
+                if let hostname = specification.hostname {
+                    config.hostname = hostname
+                }
+                config.mounts.append(contentsOf: specification.mounts.map { mount in
+                    Mount.share(
+                        source: mount.source.path,
+                        destination: mount.destination,
+                        options: mount.readOnly ? ["ro"] : []
+                    )
+                })
                 if !specification.hostEntries.isEmpty {
                     var hosts = Hosts.default
                     hosts.entries.append(contentsOf: specification.hostEntries.map {
@@ -117,6 +145,7 @@ public actor AppleRuntime: Runtime {
 
         self.manager = manager
         containers[specification.containerID] = container
+        specifications[specification.containerID] = specification
         outputCaptures[specification.containerID] = outputCapture
         inputRelays[specification.containerID] = inputRelay
         if let interface = container.interfaces.first {
@@ -125,6 +154,19 @@ public actor AppleRuntime: Runtime {
                 prefixLength: interface.ipv4Address.prefix.length
             )
         }
+    }
+
+    private static func mergedEnvironment(base: [String], overrides: [String]) -> [String] {
+        var values = base
+        for override in overrides {
+            let key = override.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init)
+            guard let key, !key.isEmpty else { continue }
+            values.removeAll { existing in
+                existing.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) == key
+            }
+            values.append(override)
+        }
+        return values
     }
 
     /// Pulls exactly the native ARM64 platform into the shared OCI store.
@@ -148,6 +190,15 @@ public actor AppleRuntime: Runtime {
         try await container.create()
         try await container.start()
         running.insert(containerID)
+    }
+
+    public func restart(_ containerID: ContainerID) async throws {
+        guard let specification = specifications[containerID] else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        try await destroy(containerID)
+        try await prepare(specification)
+        try await start(containerID)
     }
 
     public func stop(_ containerID: ContainerID) async throws {
@@ -294,6 +345,7 @@ public actor AppleRuntime: Runtime {
         inputRelays.removeValue(forKey: containerID)?.finish()
         execs = execs.filter { $0.value.containerID != containerID }
         networkEndpoints.removeValue(forKey: containerID)
+        specifications.removeValue(forKey: containerID)
     }
 
     public func networkEndpoint(for containerID: ContainerID) throws -> RuntimeNetworkEndpoint? {

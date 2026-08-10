@@ -8,15 +8,25 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let image: String
     public let command: [String]?
     public let entrypoint: [String]?
+    public let environment: [String]?
+    public let workingDirectory: String?
+    public let user: String?
+    public let hostname: String?
     public let tty: Bool
     public let openStdin: Bool
     public let publishedPorts: [PublishedPort]
     public let networkMode: String?
+    public let binds: [String]
+    public let mounts: [DockerMount]
 
     enum CodingKeys: String, CodingKey {
         case image = "Image"
         case command = "Cmd"
         case entrypoint = "Entrypoint"
+        case environment = "Env"
+        case workingDirectory = "WorkingDir"
+        case user = "User"
+        case hostname = "Hostname"
         case tty = "Tty"
         case openStdin = "OpenStdin"
         case hostConfiguration = "HostConfig"
@@ -27,11 +37,17 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         image = try values.decode(String.self, forKey: .image)
         command = try values.decodeIfPresent([String].self, forKey: .command)
         entrypoint = try values.decodeIfPresent([String].self, forKey: .entrypoint)
+        environment = try values.decodeIfPresent([String].self, forKey: .environment)
+        workingDirectory = try values.decodeIfPresent(String.self, forKey: .workingDirectory)
+        user = try values.decodeIfPresent(String.self, forKey: .user)
+        hostname = try values.decodeIfPresent(String.self, forKey: .hostname)
         tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
         openStdin = try values.decodeIfPresent(Bool.self, forKey: .openStdin) ?? false
         let hostConfiguration = try values.decodeIfPresent(DockerHostConfiguration.self, forKey: .hostConfiguration)
         publishedPorts = hostConfiguration?.publishedPorts ?? []
         networkMode = hostConfiguration?.networkMode
+        binds = hostConfiguration?.binds ?? []
+        mounts = hostConfiguration?.mounts ?? []
     }
 }
 
@@ -41,15 +57,21 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
 public struct DockerHostConfiguration: Decodable, Sendable {
     public let networkMode: String?
     public let publishedPorts: [PublishedPort]
+    public let binds: [String]
+    public let mounts: [DockerMount]
 
     enum CodingKeys: String, CodingKey {
         case networkMode = "NetworkMode"
         case portBindings = "PortBindings"
+        case binds = "Binds"
+        case mounts = "Mounts"
     }
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         networkMode = try values.decodeIfPresent(String.self, forKey: .networkMode)
+        binds = try values.decodeIfPresent([String].self, forKey: .binds) ?? []
+        mounts = try values.decodeIfPresent([DockerMount].self, forKey: .mounts) ?? []
         let hasPortBindings: Bool
         if values.contains(.portBindings) {
             hasPortBindings = try !values.decodeNil(forKey: .portBindings)
@@ -83,6 +105,34 @@ public struct DockerHostConfiguration: Decodable, Sendable {
         publishedPorts = parsed.sorted {
             ($0.transport.rawValue, $0.containerPort, $0.hostPort) < ($1.transport.rawValue, $1.containerPort, $1.hostPort)
         }
+    }
+}
+
+public enum DockerMountType: String, Decodable, Sendable {
+    case bind
+    case volume
+    case tmpfs
+}
+
+public struct DockerMount: Decodable, Sendable {
+    public let type: DockerMountType
+    public let source: String
+    public let target: String
+    public let readOnly: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case type = "Type"
+        case source = "Source"
+        case target = "Target"
+        case readOnly = "ReadOnly"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        type = try values.decodeIfPresent(DockerMountType.self, forKey: .type) ?? .volume
+        source = try values.decodeIfPresent(String.self, forKey: .source) ?? ""
+        target = try values.decode(String.self, forKey: .target)
+        readOnly = try values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
     }
 }
 

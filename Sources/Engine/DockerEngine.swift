@@ -4,6 +4,7 @@ import Foundation
 import Images
 import Networking
 import Runtime
+import Volumes
 
 /// The M2 Docker semantic layer. It translates typed Engine API DTOs to the
 /// lifecycle and image services; no route handler reaches into native runtime
@@ -12,6 +13,7 @@ public actor DockerEngine {
     private let images: EngineImageStore
     private let containers: EngineContainerManager
     private let networks: NetworkManager
+    private let volumes: VolumeManager
     private let portForwarder: PortForwarder
     private let events: EngineEventBus
     private var publishedPortRequests: [ContainerID: [PublishedPort]] = [:]
@@ -21,12 +23,14 @@ public actor DockerEngine {
         images: EngineImageStore,
         runtime: any Runtime,
         networks: NetworkManager = NetworkManager(),
+        volumes: VolumeManager = VolumeManager(),
         portForwarder: PortForwarder = PortForwarder(),
         events: EngineEventBus = EngineEventBus()
     ) {
         self.images = images
         self.containers = EngineContainerManager(runtime: runtime)
         self.networks = networks
+        self.volumes = volumes
         self.portForwarder = portForwarder
         self.events = events
     }
@@ -65,6 +69,34 @@ public actor DockerEngine {
     public func removeNetwork(_ identifier: String) async throws {
         let network = try await networks.resolve(identifier)
         try await networks.remove(network.id)
+    }
+
+    public func listVolumes() async throws -> DockerVolumeListResponse {
+        let records = try await volumes.allVolumes()
+        return DockerVolumeListResponse(volumes: records.map(DockerVolumeResource.init))
+    }
+
+    public func createVolume(_ request: DockerVolumeCreateRequest) async throws -> DockerVolumeResource {
+        let name: LocalVolumeName
+        if let requestedName = request.name {
+            name = requestedName
+        } else {
+            name = try LocalVolumeName("strudel-" + UUID().uuidString.lowercased())
+        }
+        let record = try await volumes.create(name: name, driver: request.driver, labels: request.labels)
+        return DockerVolumeResource(record: record)
+    }
+
+    public func inspectVolume(_ rawName: String) async throws -> DockerVolumeResource {
+        let name = try LocalVolumeName(rawName)
+        guard let record = try await volumes.localVolume(named: name) else {
+            throw VolumeManagerError.notFound(name)
+        }
+        return DockerVolumeResource(record: record)
+    }
+
+    public func removeVolume(_ rawName: String) async throws {
+        try await volumes.remove(try LocalVolumeName(rawName))
     }
 
     public func connectNetwork(_ identifier: String, request: DockerNetworkConnectRequest) async throws {
@@ -197,12 +229,15 @@ public actor DockerEngine {
         guard try await images.image(for: image) != nil else {
             throw DockerEngineError.imageNotFound(image)
         }
-        let command = (request.entrypoint ?? []) + (request.command ?? [])
+        let imageConfiguration = try await images.configuration(for: image)
+        let command = (request.entrypoint ?? imageConfiguration.entrypoint) +
+            (request.command ?? imageConfiguration.command)
         guard !command.isEmpty else {
             throw DockerEngineError.commandRequired(image)
         }
         let id = ContainerID(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
         let name = try ContainerName(requestedName ?? "strudel-\(id.rawValue.prefix(12))")
+        let mounts = try await runtimeMounts(for: request, containerID: id)
         let network = request.networkMode == "none" ? nil : try await networks.ensureDefaultNetwork()
         if let network {
             try await networks.attach(
@@ -225,7 +260,12 @@ public actor DockerEngine {
                 command: command,
                 io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.openStdin),
                 networking: network != nil,
-                hostEntries: hostEntries
+                hostEntries: hostEntries,
+                environment: request.environment,
+                workingDirectory: request.workingDirectory,
+                user: request.user,
+                hostname: request.hostname,
+                mounts: mounts
             )
         } catch {
             if let network { try? await networks.detach(containerID: id, from: network.id) }
@@ -261,6 +301,19 @@ public actor DockerEngine {
         let record = try await containers.stop(selector)
         await deactivatePublishedPorts(for: record.id)
         await events.publish(EngineEvent(action: .stop, containerID: record.id))
+    }
+
+    public func restart(_ identifier: String) async throws {
+        let selector = try await selector(for: identifier)
+        let record = try await containers.restart(selector)
+        do {
+            try await activatePublishedPorts(for: record.id)
+        } catch {
+            _ = try? await containers.stop(selector)
+            throw error
+        }
+        await events.publish(EngineEvent(action: .stop, containerID: record.id))
+        await events.publish(EngineEvent(action: .start, containerID: record.id))
     }
 
     public func kill(_ identifier: String, signal: DockerSignal) async throws {
@@ -475,6 +528,77 @@ public actor DockerEngine {
 
     private func selector(for identifier: String) async throws -> ContainerSelector {
         try await containers.selector(matching: identifier)
+    }
+
+    private func runtimeMounts(
+        for request: DockerContainerCreateRequest,
+        containerID: ContainerID
+    ) async throws -> [RuntimeMount] {
+        var mounts: [RuntimeMount] = []
+        var destinations = Set<String>()
+
+        func append(_ mount: RuntimeMount) throws {
+            guard destinations.insert(mount.destination).inserted else {
+                throw DockerEngineError.invalidMount(mount.destination)
+            }
+            mounts.append(mount)
+        }
+
+        for rawBind in request.binds {
+            let components = rawBind.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false)
+            guard components.count == 2 || components.count == 3 else {
+                throw DockerEngineError.invalidMount(rawBind)
+            }
+            let source = String(components[0])
+            let destination = try ContainerPath(String(components[1]))
+            let options = components.count == 3 ? String(components[2]).split(separator: ",").map(String.init) : []
+            guard options.allSatisfy({ $0 == "ro" || $0 == "rw" }) else {
+                throw DockerEngineError.invalidMount(rawBind)
+            }
+            let readOnly = options.contains("ro")
+            if source.hasPrefix("/") {
+                let bind = try await volumes.bindMount(
+                    source: HostPath(path: source),
+                    destination: destination,
+                    readOnly: readOnly
+                )
+                try bind.validateSource()
+                try append(RuntimeMount(source: bind.source.url, destination: bind.destination.rawValue, readOnly: bind.readOnly))
+            } else {
+                let name = try LocalVolumeName(source)
+                let volume = try await volumes.ensure(name: name)
+                try append(RuntimeMount(source: volume.mountPath.url, destination: destination.rawValue, readOnly: readOnly))
+            }
+        }
+
+        for mount in request.mounts {
+            let destination = try ContainerPath(mount.target)
+            switch mount.type {
+            case .tmpfs:
+                throw DockerEngineError.unsupportedMountType(.tmpfs)
+            case .bind:
+                guard mount.source.hasPrefix("/") else {
+                    throw DockerEngineError.invalidMount(mount.source)
+                }
+                let bind = try await volumes.bindMount(
+                    source: HostPath(path: mount.source),
+                    destination: destination,
+                    readOnly: mount.readOnly
+                )
+                try bind.validateSource()
+                try append(RuntimeMount(source: bind.source.url, destination: bind.destination.rawValue, readOnly: bind.readOnly))
+            case .volume:
+                let name: LocalVolumeName
+                if mount.source.isEmpty {
+                    name = try LocalVolumeName("anonymous-(containerID.rawValue.prefix(12))-(UUID().uuidString.prefix(8).lowercased())")
+                } else {
+                    name = try LocalVolumeName(mount.source)
+                }
+                let volume = try await volumes.ensure(name: name)
+                try append(RuntimeMount(source: volume.mountPath.url, destination: destination.rawValue, readOnly: mount.readOnly))
+            }
+        }
+        return mounts
     }
 
     private func activatePublishedPorts(for id: ContainerID) async throws {
@@ -745,6 +869,8 @@ public enum DockerEngineError: Error, Sendable {
     case invalidNetworkConfiguration
     case unsupportedNetworkMode(String)
     case publishedPortsRequireNetworkingDataPlane
+    case invalidMount(String)
+    case unsupportedMountType(DockerMountType)
 
     // DO NOT REMOVE: retained names for the original native-vmnet gate.
     // case publishedPortsRequireNetworkRuntime
@@ -832,6 +958,36 @@ public enum DockerEngineRoutes {
                 try await engine.disconnectNetwork(request.pathParameters["id"]!, request: disconnect)
                 return HTTPResponse(statusCode: 200)
             } catch { return dockerResponse(for: error) }
+        }
+        await router.register(method: .get, path: "/volumes") { _ in
+            do {
+                return .json(value: try await engine.listVolumes())
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .post, path: "/volumes/create") { request in
+            do {
+                let create = try JSONDecoder().decode(DockerVolumeCreateRequest.self, from: request.body)
+                return .json(status: 201, value: try await engine.createVolume(create))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .get, path: "/volumes/{name...}") { request in
+            do {
+                return .json(value: try await engine.inspectVolume(request.pathParameters["name"]!))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .delete, path: "/volumes/{name...}") { request in
+            do {
+                try await engine.removeVolume(request.pathParameters["name"]!)
+                return HTTPResponse(statusCode: 204)
+            } catch {
+                return dockerResponse(for: error)
+            }
         }
         await router.register(method: .post, path: "/images/create") { request in
             do {
@@ -954,6 +1110,14 @@ public enum DockerEngineRoutes {
         await router.register(method: .post, path: "/containers/{id}/stop") { request in
             do {
                 try await engine.stop(request.pathParameters["id"]!)
+                return HTTPResponse(statusCode: 204)
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .post, path: "/containers/{id}/restart") { request in
+            do {
+                try await engine.restart(request.pathParameters["id"]!)
                 return HTTPResponse(statusCode: 204)
             } catch {
                 return dockerResponse(for: error)
@@ -1115,6 +1279,26 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         .json(status: 400, value: DockerError("network mode " + mode + " is not supported"))
     case DockerEngineError.publishedPortsRequireNetworkingDataPlane:
         .json(status: 400, value: DockerError("published ports require a runtime networking data plane"))
+    case DockerEngineError.invalidMount(let mount):
+        .json(status: 400, value: DockerError("invalid mount: " + mount))
+    case DockerEngineError.unsupportedMountType(let type):
+        .json(status: 400, value: DockerError("mount type " + type.rawValue + " is not supported"))
+    case let error as DockerVolumeAPIError:
+        switch error {
+        case .unsupportedDriver(let driver):
+            .json(status: 400, value: DockerError("volume driver " + driver + " is not supported"))
+        }
+    case VolumeManagerError.notFound:
+        .json(status: 404, value: DockerError("volume not found"))
+    case VolumeManagerError.nameInUse:
+        .json(status: 409, value: DockerError("volume name is already in use"))
+    case VolumeManagerError.driverMismatch:
+        .json(status: 409, value: DockerError("volume driver does not match existing volume"))
+    case LocalVolumeNameError.empty, LocalVolumeNameError.invalid, LocalVolumeNameError.tooLong,
+         HostPathError.notAFileURL, HostPathError.notAbsolute, HostPathError.containsNUL,
+         ContainerPathError.empty, ContainerPathError.notAbsolute, ContainerPathError.containsNUL,
+         ContainerPathError.escapesRoot, BindMountError.sourceNotFound:
+        .json(status: 400, value: DockerError("invalid volume or mount path"))
     case PortForwarderError.unsupportedTransport(let transport):
         .json(status: 400, value: DockerError("published transport " + transport.rawValue + " is not supported"))
     case PortForwarderError.hostPortInUse(let port):

@@ -8,6 +8,11 @@ public struct RuntimeSpecification: Sendable, Equatable {
     public let io: ContainerIOConfiguration
     public let networking: Bool
     public let hostEntries: [RuntimeHostEntry]
+    public let environment: [String]?
+    public let workingDirectory: String?
+    public let user: String?
+    public let hostname: String?
+    public let mounts: [RuntimeMount]
 
     public init(
         containerID: ContainerID,
@@ -15,7 +20,12 @@ public struct RuntimeSpecification: Sendable, Equatable {
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         networking: Bool = true,
-        hostEntries: [RuntimeHostEntry] = []
+        hostEntries: [RuntimeHostEntry] = [],
+        environment: [String]? = nil,
+        workingDirectory: String? = nil,
+        user: String? = nil,
+        hostname: String? = nil,
+        mounts: [RuntimeMount] = []
     ) {
         self.containerID = containerID
         self.image = image
@@ -23,6 +33,25 @@ public struct RuntimeSpecification: Sendable, Equatable {
         self.io = io
         self.networking = networking
         self.hostEntries = hostEntries
+        self.environment = environment
+        self.workingDirectory = workingDirectory
+        self.user = user
+        self.hostname = hostname
+        self.mounts = mounts
+    }
+}
+
+/// A host-backed filesystem exposed at a validated guest path. Runtime owns
+/// the native mount translation; Engine owns Docker bind/named-volume parsing.
+public struct RuntimeMount: Sendable, Equatable {
+    public let source: URL
+    public let destination: String
+    public let readOnly: Bool
+
+    public init(source: URL, destination: String, readOnly: Bool = false) {
+        self.source = source.standardizedFileURL
+        self.destination = destination
+        self.readOnly = readOnly
     }
 }
 
@@ -70,6 +99,7 @@ public struct RuntimeTerminalSize: Sendable, Equatable {
 public protocol Runtime: Sendable {
     func prepare(_ specification: RuntimeSpecification) async throws
     func start(_ containerID: ContainerID) async throws
+    func restart(_ containerID: ContainerID) async throws
     func wait(_ containerID: ContainerID) async throws -> ProcessOutput
     func outputSnapshot(for containerID: ContainerID) async throws -> [ProcessOutputChunk]
     func outputStream(for containerID: ContainerID) async throws -> AsyncStream<ProcessOutputChunk>
@@ -90,6 +120,11 @@ public protocol Runtime: Sendable {
 }
 
 public extension Runtime {
+    func restart(_ containerID: ContainerID) async throws {
+        _ = containerID
+        throw RuntimeError.notImplemented
+    }
+
     func networkEndpoint(for containerID: ContainerID) async throws -> RuntimeNetworkEndpoint? {
         _ = containerID
         return nil

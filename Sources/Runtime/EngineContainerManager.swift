@@ -9,6 +9,7 @@ import Foundation
 public actor EngineContainerManager {
     private let runtime: any Runtime
     private var records: [ContainerID: ContainerRecord] = [:]
+    private var specifications: [ContainerID: RuntimeSpecification] = [:]
     private var identifiersByName: [ContainerName: ContainerID] = [:]
     private var exitObservers: [ContainerID: Task<Void, Never>] = [:]
     private var completedOutput: [ContainerID: ProcessOutput] = [:]
@@ -26,7 +27,12 @@ public actor EngineContainerManager {
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         networking: Bool = true,
-        hostEntries: [RuntimeHostEntry] = []
+        hostEntries: [RuntimeHostEntry] = [],
+        environment: [String]? = nil,
+        workingDirectory: String? = nil,
+        user: String? = nil,
+        hostname: String? = nil,
+        mounts: [RuntimeMount] = []
     ) async throws -> ContainerRecord {
         guard records[id] == nil else {
             throw EngineContainerManagerError.duplicateID(id)
@@ -36,17 +42,22 @@ public actor EngineContainerManager {
         }
 
         let record = try ContainerRecord(id: id, name: name, image: image, command: command, io: io)
-        try await runtime.prepare(
-            RuntimeSpecification(
+        let specification = RuntimeSpecification(
                 containerID: id,
                 image: image,
                 command: command,
                 io: io,
                 networking: networking,
-                hostEntries: hostEntries
+                hostEntries: hostEntries,
+                environment: environment,
+                workingDirectory: workingDirectory,
+                user: user,
+                hostname: hostname,
+                mounts: mounts
             )
-        )
+        try await runtime.prepare(specification)
         records[id] = record
+        specifications[id] = specification
         identifiersByName[name] = id
         return record
     }
@@ -72,6 +83,19 @@ public actor EngineContainerManager {
             throw error
         }
         records[id] = record
+        observeExit(for: id)
+        return record
+    }
+
+    public func restart(_ selector: ContainerSelector) async throws -> ContainerRecord {
+        let id = try resolve(selector)
+        guard var record = records[id], specifications[id] != nil else {
+            throw EngineContainerManagerError.notFound(selector)
+        }
+        try await runtime.restart(id)
+        try record.markRunning()
+        records[id] = record
+        completedOutput.removeValue(forKey: id)
         observeExit(for: id)
         return record
     }
@@ -116,6 +140,7 @@ public actor EngineContainerManager {
         }
         try await runtime.destroy(id)
         records.removeValue(forKey: id)
+        specifications.removeValue(forKey: id)
         identifiersByName.removeValue(forKey: record.name)
     }
 
