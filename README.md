@@ -127,6 +127,7 @@ Strudel through `/images/load`.
   the Swift implementation.
 - `Strudel.entitlements` — the macOS virtualization entitlement used when the
   binary is signed for VM execution.
+- `Makefile` — release build/sign/serve/test recipes and Docker/Buildx setup.
 
 ### Tests
 
@@ -134,6 +135,58 @@ Strudel through `/images/load`.
 Runtime, Build, Networking, Volumes, and State. The tests favor observable
 contracts: Docker JSON field names, state transitions, archive media types,
 socket framing, path safety, network allocation, and cleanup behavior.
+
+### Coverage and performance boundaries
+
+The current suite has 73 fast tests. It is strong at contract and failure
+coverage, but it is not yet a complete Docker compatibility matrix:
+
+| Area | Automated coverage today | Remaining practical gap |
+| --- | --- | --- |
+| Docker API/model | Typed requests/responses, versioning, routing, errors, labels, network settings, log frames | More endpoint combinations and client-version matrix |
+| Engine lifecycle | Container state transitions, recovery, selector resolution, fake-runtime I/O delegation | More concurrent clients and restart/crash scenarios |
+| State/network/volumes | Atomic recovery, path safety, IPv4/IPAM, aliases, local volumes, bind mounts | Long-running and contention tests |
+| Images/build | Docker archive import, gzip layers, image-reference/auth validation, BuildKit validation/manager lifecycle | Real registry pulls and BuildKit execution are live checks |
+| Runtime | Protocol-level fake-runtime tests | Kernel-backed Apple Containerization runs are live checks |
+| Compose | Compose labels/network-settings contracts and a live smoke fixture | No automated Compose version/feature matrix in `swift test` |
+| Logs | Captured snapshot/stream delegation and Docker multiplex framing | End-to-end HTTP log streaming is exercised by the live benchmark |
+
+The practical implication is that `swift test` is a regression suite for
+contracts, not proof of Docker Desktop compatibility. The real kernel,
+BuildKit guest, Docker CLI, and Compose path must still be exercised on a
+macOS ARM64 host.
+
+The repository now includes a small performance harness for that live layer.
+Start Strudel first with `make serve`, then run:
+
+```bash
+make benchmark                         # lifecycle plus Compose build path
+ITERATIONS=10 make benchmark BENCHMARK_COMPOSE=0
+make benchmark-native                  # direct Containerization baseline
+make profile                           # Time Profiler trace + API benchmark
+make profile PROFILE_TEMPLATE=Allocations PROFILE_SECONDS=30
+```
+
+`make benchmark` uses `/usr/bin/time -l` and reports wall time, CPU time, and
+peak resident memory for an image pull, Docker API version, volume creation,
+container preparation/start/exec/logs/stop/remove, and a small real Compose
+`up --build`, `ps`, `exec`, `logs`, and `down -v` flow. The default pull target
+is `alpine:3.20`; set `BENCHMARK_PULL=0` to isolate orchestration from registry
+and image-store work. `make benchmark-native` times the direct
+Containerization spike as a baseline, though it is not perfectly apples to
+apples because the spike includes its own image-store lookup/pull path.
+
+`Benchmarks/baseline.md` records the checked-in reference run, including the
+host/tool versions, measured operations, and the distinction between CLI
+process memory and Strudel daemon memory. Repeat the same command on the same
+class of host before comparing changes; network, image-cache, guest startup,
+and BuildKit cache state can dominate cold timings.
+
+`make profile` attaches Xcode Instruments' `Time Profiler` to the running
+Strudel process while it runs the Docker lifecycle benchmark. Use the
+`Allocations` template to investigate memory churn. Traces are written under
+`.build/profiles/`; set `PID=...` when more than one Strudel process is
+running. Set `PROFILE_COMPOSE=1` when profiling the Compose build path too.
 
 ## State, storage, and recovery
 
@@ -152,6 +205,10 @@ state-root/
   buildkit/    BuildKit configuration, workspace, cache, and public.sock
   ...          Containerization's native image/container data
 ```
+
+The daemon's built-in default remains the Application Support directory. The
+Make workflow passes `~/.strudel` explicitly so its Buildx Unix socket has a
+simple path; this is only a path choice, not a different storage model.
 
 `StateStore` writes each JSON document to a same-directory temporary file,
 flushes it, and atomically replaces the destination. It validates identifiers
@@ -235,7 +292,8 @@ These boundaries are part of the current contract, not hidden fallbacks:
 - Docker image archive export through `docker image save` until the native
   archive adapter is implemented. Client archive sources and unsupported
   archive media types are rejected explicitly.
-- Registry-authenticated Engine image-create flows, remote-URL image sources,
+- Registry-authenticated Engine image-create flows (anonymous pulls work;
+  credentials are not forwarded yet), remote-URL image sources,
   unsupported image filters/delete options, shared-size image reporting, and
   `/build/prune`. The BuildKit cache is owned by its guest and is not silently
   discarded by the Engine.
@@ -250,20 +308,64 @@ preserves the native ARM64 and explicit-resource contract.
 
 ## Build, run, and test
 
-Build and run the daemon with an explicit kernel, socket, and state root:
+The top-level `Makefile` is the normal developer entry point. It uses a
+release build, ad-hoc signing, the standard local ARM64 kernel location, a
+stable `/tmp/strudel.sock`, and `~/.strudel` for persistent Engine state.
+Override `KERNEL`, `SOCKET`, or `STATE_DIR` when needed.
 
 ```bash
-swift build
-codesign --force --sign - --entitlements Strudel.entitlements .build/debug/strudel
-codesign --verify --verbose=2 .build/debug/strudel
-
-.build/debug/strudel \
-  --kernel "/absolute/path/to/vmlinux-arm64" \
-  --socket /tmp/strudel.sock \
-  --state-dir "$HOME/Library/Application Support/strudel"
+make build       # release build
+make sign        # release build plus ad-hoc signing
+make verify      # sign, then verify the code signature
+make test        # complete Swift test suite
 ```
 
-Then point Docker clients at Strudel:
+Start the Docker-compatible daemon in the foreground:
+
+```bash
+make serve
+```
+
+`make serve` builds and signs the release binary, starts the BuildKit guest,
+and serves the Engine at `/tmp/strudel.sock`. It prints the shell setup line;
+in another terminal, run:
+
+```bash
+eval "$(make env)"
+docker version
+docker info
+docker ps
+```
+
+The `eval` is necessary because a child `make` process cannot export
+environment variables into the shell that invoked it. After the server is
+running, register its BuildKit endpoint once if you need Compose builds:
+
+```bash
+make builder
+docker compose up --build -d
+```
+
+Or let Make run Compose with the correct endpoint and builder for one command:
+
+```bash
+make compose
+```
+
+The direct commands remain available when a custom setup is required:
+
+```bash
+swift build --configuration release
+codesign --force --sign - --entitlements Strudel.entitlements .build/release/strudel
+codesign --verify --verbose=2 .build/release/strudel
+
+.build/release/strudel \
+  --kernel "/absolute/path/to/vmlinux-arm64" \
+  --socket /tmp/strudel.sock \
+  --state-dir "$HOME/.strudel"
+```
+
+Then point Docker clients at Strudel if you are not using `make env`:
 
 ```bash
 DOCKER_HOST=unix:///tmp/strudel.sock docker version
@@ -274,9 +376,9 @@ The `spike` subcommand remains a narrow direct Containerization lifecycle
 proof, separate from the Docker API:
 
 ```bash
-.build/debug/strudel spike \
+.build/release/strudel spike \
   --kernel "/absolute/path/to/vmlinux-arm64" \
-  --state-dir "$HOME/Library/Application Support/strudel/m0"
+  --state-dir "$HOME/.strudel/m0"
 ```
 
 Run the test suite with:
@@ -287,16 +389,26 @@ swift test
 
 ### Live Compose build
 
-Strudel starts its BuildKit guest at
-`$STATE_ROOT/buildkit/public.sock`. Register that socket as a remote Buildx
-builder, then set `BUILDX_BUILDER` for Compose:
+Strudel starts its BuildKit guest at `STATE_DIR/buildkit/public.sock`. The
+Make workflow handles the endpoint and builder setup:
+
+```bash
+make serve                         # in terminal 1
+eval "$(make env)"                 # in terminal 2
+make builder
+docker compose up --build -d
+```
+
+`make compose` combines the builder setup and Compose invocation. For a manual
+state root, register its socket as a remote Buildx builder and set
+`BUILDX_BUILDER` for Compose:
 
 ```bash
 docker buildx create \
   --name strudel \
   --driver remote \
   --use \
-  "unix://$HOME/Library/Application Support/strudel/buildkit/public.sock"
+  "unix:///absolute/path/to/state/buildkit/public.sock"
 
 BUILDX_BUILDER=strudel \
 DOCKER_HOST=unix:///tmp/strudel.sock \

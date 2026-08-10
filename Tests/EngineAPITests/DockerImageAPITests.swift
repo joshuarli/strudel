@@ -35,6 +35,32 @@ func dockerImageCreateRequestPreservesQueryWireShapeAndCurrentPlatformValidation
 }
 
 @Test
+func dockerImageCreateAcceptsAnonymousDockerRegistryAuthAndRejectsCredentials() throws {
+    for payload in [
+        #"{"auths":{}}"#,
+        #"{"username":"","password":"","serveraddress":"","auth":"","identitytoken":"","registrytoken":""}"#
+    ] {
+        let anonymousAuth = try DockerRegistryAuth(Data(payload.utf8).base64EncodedString())
+        let anonymousRequest = DockerImageCreateRequest(
+            fromImage: try DockerImageReference("alpine"),
+            registryAuth: anonymousAuth
+        )
+        try anonymousRequest.validateForCurrentRuntime()
+    }
+
+    let credentialedAuth = try DockerRegistryAuth(
+        Data(#"{"username":"user","password":"secret"}"#.utf8).base64EncodedString()
+    )
+    let credentialedRequest = DockerImageCreateRequest(
+        fromImage: try DockerImageReference("alpine"),
+        registryAuth: credentialedAuth
+    )
+    #expect(throws: DockerImageAPIError.unsupportedOperation(.create, .registryAuthenticationNotWired)) {
+        try credentialedRequest.validateForCurrentRuntime()
+    }
+}
+
+@Test
 func dockerImageCreateRejectsArchiveSourceAndUnsupportedPlatform() throws {
     let archiveRequest = try JSONDecoder().decode(
         DockerImageCreateRequest.self,

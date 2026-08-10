@@ -492,6 +492,31 @@ public struct DockerRegistryAuth: Codable, Equatable, Sendable {
         var container = encoder.singleValueContainer()
         try container.encode(encodedValue)
     }
+
+    /// Docker CLI sends an auth header even when no registry credentials exist.
+    /// The header is a base64-encoded empty auth config (or an empty `auths`
+    /// map), which is materially different from credentials that this runtime
+    /// does not yet forward to Containerization.ImageStore.
+    public var isAnonymous: Bool {
+        guard let data = Data(base64Encoded: encodedValue),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let values = object as? [String: Any] else {
+            return false
+        }
+        guard !values.isEmpty else { return true }
+
+        let knownEmptyFields = Set([
+            "username", "password", "email", "serveraddress", "auth",
+            "identitytoken", "registrytoken"
+        ])
+        return values.allSatisfy { key, value in
+            if key == "auths" {
+                return (value as? [String: Any])?.isEmpty == true
+            }
+            guard knownEmptyFields.contains(key) else { return false }
+            return (value as? String)?.isEmpty == true
+        }
+    }
 }
 
 public struct DockerImageCreateRequest: Codable, Equatable, Sendable {
@@ -565,7 +590,7 @@ public struct DockerImageCreateRequest: Codable, Equatable, Sendable {
     public func validateForCurrentRuntime() throws {
         try validate()
         if let platform { try platform.validateForCurrentRuntime() }
-        if registryAuth != nil {
+        if let registryAuth, !registryAuth.isAnonymous {
             throw DockerImageAPIError.unsupportedOperation(.create, .registryAuthenticationNotWired)
         }
     }

@@ -1,0 +1,11 @@
+services:
+  app:
+    image: strudel-benchmark:latest
+    build:
+      context: .
+    command: ["sh", "-c", "printf 'compose-benchmark\\n'; printf 'persistent-data\\n' > /data/message; while :; do sleep 1; done"]
+    volumes:
+      - benchmark-data:/data
+
+volumes:
+  benchmark-data:

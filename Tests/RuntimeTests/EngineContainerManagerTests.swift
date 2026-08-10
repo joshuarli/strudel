@@ -58,6 +58,32 @@ func containerManagerResolvesAnUnambiguousIDPrefix() async throws {
 }
 
 @Test
+func containerManagerReturnsCapturedLogsByContainerSelector() async throws {
+    let chunks = [
+        ProcessOutputChunk(stream: .stdout, data: Data("hello\n".utf8)),
+        ProcessOutputChunk(stream: .stderr, data: Data("warning\n".utf8))
+    ]
+    let runtime = TestRuntime(exitCode: 0, outputChunks: chunks)
+    let manager = EngineContainerManager(runtime: runtime)
+    let name = try ContainerName("logs")
+    _ = try await manager.create(
+        id: ContainerID("container-logs"),
+        name: name,
+        image: ImageReference("alpine"),
+        command: ["sh"]
+    )
+
+    #expect(try await manager.outputSnapshot(for: .name(name)) == chunks)
+
+    let stream = try await manager.outputStream(for: .id(ContainerID("container-logs")))
+    var streamed: [ProcessOutputChunk] = []
+    for await chunk in stream {
+        streamed.append(chunk)
+    }
+    #expect(streamed == chunks)
+}
+
+@Test
 func containerManagerRestoresAStoppedSpecificationAndPreparesItBeforeStart() async throws {
     let runtime = TestRuntime(exitCode: 0)
     let manager = EngineContainerManager(runtime: runtime)
@@ -109,11 +135,17 @@ private actor TestRuntime: Runtime {
 
     private let exitCode: Int32
     private let waitForever: Bool
+    private let outputChunks: [ProcessOutputChunk]
     private(set) var operations: [Operation] = []
 
-    init(exitCode: Int32, waitForever: Bool = false) {
+    init(
+        exitCode: Int32,
+        waitForever: Bool = false,
+        outputChunks: [ProcessOutputChunk] = []
+    ) {
         self.exitCode = exitCode
         self.waitForever = waitForever
+        self.outputChunks = outputChunks
     }
 
     func prepare(_ specification: RuntimeSpecification) async throws {
@@ -137,12 +169,18 @@ private actor TestRuntime: Runtime {
 
     func outputStream(for containerID: ContainerID) async throws -> AsyncStream<ProcessOutputChunk> {
         _ = containerID
-        return AsyncStream { $0.finish() }
+        let chunks = outputChunks
+        return AsyncStream { continuation in
+            for chunk in chunks {
+                continuation.yield(chunk)
+            }
+            continuation.finish()
+        }
     }
 
     func outputSnapshot(for containerID: ContainerID) async throws -> [ProcessOutputChunk] {
         _ = containerID
-        return []
+        return outputChunks
     }
 
     func writeStdin(_ data: Data, to containerID: ContainerID) async throws {
