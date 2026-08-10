@@ -24,7 +24,9 @@ public actor EngineContainerManager {
         name: ContainerName,
         image: ImageReference,
         command: [String],
-        io: ContainerIOConfiguration = ContainerIOConfiguration()
+        io: ContainerIOConfiguration = ContainerIOConfiguration(),
+        networking: Bool = true,
+        hostEntries: [RuntimeHostEntry] = []
     ) async throws -> ContainerRecord {
         guard records[id] == nil else {
             throw EngineContainerManagerError.duplicateID(id)
@@ -35,11 +37,22 @@ public actor EngineContainerManager {
 
         let record = try ContainerRecord(id: id, name: name, image: image, command: command, io: io)
         try await runtime.prepare(
-            RuntimeSpecification(containerID: id, image: image, command: command, io: io)
+            RuntimeSpecification(
+                containerID: id,
+                image: image,
+                command: command,
+                io: io,
+                networking: networking,
+                hostEntries: hostEntries
+            )
         )
         records[id] = record
         identifiersByName[name] = id
         return record
+    }
+
+    public func networkEndpoint(for selector: ContainerSelector) async throws -> RuntimeNetworkEndpoint? {
+        try await runtime.networkEndpoint(for: resolve(selector))
     }
 
     public func start(_ selector: ContainerSelector) async throws -> ContainerRecord {

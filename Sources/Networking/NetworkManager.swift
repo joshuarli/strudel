@@ -11,6 +11,20 @@ public actor NetworkManager {
 
     public init() {}
 
+    /// The built-in Docker bridge is a logical Engine record. Its runtime
+    /// interface is supplied independently by the entitlement-free NAT data
+    /// plane, so creating this record never touches host networking state.
+    public func ensureDefaultNetwork() throws -> NetworkRecord {
+        let defaultName = try! NetworkName("bridge")
+        if let existing = network(named: defaultName) {
+            return existing
+        }
+        return try create(
+            name: defaultName,
+            labels: NetworkLabels(["com.docker.network.default": "true"])
+        )
+    }
+
     public func network(for id: NetworkID) -> NetworkRecord? {
         networks[id]
     }

@@ -277,3 +277,63 @@ public struct DockerNetworkContainer: Encodable, Sendable {
         case ipv6Address = "IPv6Address"
     }
 }
+
+public struct DockerNetworkConnectRequest: Decodable, Sendable {
+    public let container: String
+    public let endpoint: DockerNetworkEndpointConfig?
+
+    enum CodingKeys: String, CodingKey {
+        case container = "Container"
+        case endpoint = "EndpointConfig"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        container = try values.decode(String.self, forKey: .container)
+        endpoint = try values.decodeIfPresent(DockerNetworkEndpointConfig.self, forKey: .endpoint)
+    }
+}
+
+public struct DockerNetworkEndpointConfig: Decodable, Sendable {
+    public let aliases: [String]
+    public let ipam: DockerNetworkEndpointIPAM?
+
+    enum CodingKeys: String, CodingKey {
+        case aliases = "Aliases"
+        case ipam = "IPAMConfig"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        aliases = try values.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        ipam = try values.decodeIfPresent(DockerNetworkEndpointIPAM.self, forKey: .ipam)
+    }
+}
+
+public struct DockerNetworkEndpointIPAM: Decodable, Sendable {
+    public let ipv4Address: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ipv4Address = "IPv4Address"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        ipv4Address = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent(String.self, forKey: .ipv4Address)
+    }
+}
+
+public struct DockerNetworkDisconnectRequest: Decodable, Sendable {
+    public let container: String
+    public let force: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case container = "Container"
+        case force = "Force"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        container = try values.decode(String.self, forKey: .container)
+        force = try values.decodeIfPresent(Bool.self, forKey: .force) ?? false
+    }
+}

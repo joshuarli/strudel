@@ -1,4 +1,5 @@
 import Containerization
+import ContainerizationExtras
 import ContainerizationOS
 import EngineModel
 import Foundation
@@ -17,6 +18,7 @@ public actor AppleRuntime: Runtime {
     private var preparing: Set<ContainerID> = []
     private var running: Set<ContainerID> = []
     private var execs: [ExecID: PreparedExec] = [:]
+    private var networkEndpoints: [ContainerID: RuntimeNetworkEndpoint] = [:]
 
     /// Creates a runtime backed directly by Containerization's VM APIs.
     ///
@@ -34,16 +36,14 @@ public actor AppleRuntime: Runtime {
             throw AppleRuntimeError.kernelNotFound(kernelURL)
         }
 
-        // The entitlement-free M4 milestone intentionally constructs no
-        // Containerization network here. Containers remain runnable for the
-        // lifecycle work, while the Engine's logical network state is tested
-        // independently from guest packet reachability.
-        // DO NOT REMOVE: waiting for an entitlement-free runtime data plane.
         manager = try await ContainerManager(
             kernel: Kernel(path: kernelURL, platform: .linuxArm),
             initfsReference: initfsReference,
             root: stateRoot,
-            network: nil
+            // VZNATNetworkDeviceAttachment is provided by
+            // Virtualization.framework and does not require the restricted
+            // com.apple.vm.networking entitlement required by VmnetNetwork.
+            network: EntitlementFreeNATNetwork()
         )
 
         // DO NOT REMOVE: this is the deferred native-vmnet backend. It needs
@@ -74,7 +74,6 @@ public actor AppleRuntime: Runtime {
         // `ContainerManager.create` is mutating and async. Swift intentionally
         // forbids passing an actor-isolated stored value `inout` across that
         // suspension point, so use its value semantics explicitly. M0 passes
-        // `networking: false`; therefore this operation does not mutate shared
         // network allocation state before the updated manager is stored back.
         var manager = manager
         let imageReference = specification.image.canonicalDockerReference()
@@ -88,9 +87,7 @@ public actor AppleRuntime: Runtime {
                 specification.containerID.rawValue,
                 image: image,
                 rootfsSizeInBytes: 1_073_741_824,
-                // DO NOT REMOVE: networking stays disabled until an
-                // entitlement-free runtime data plane is implemented.
-                networking: false
+                networking: specification.networking
             ) { config in
                 config.cpus = 1
                 config.memoryInBytes = 512 * 1_024 * 1_024
@@ -100,6 +97,13 @@ public actor AppleRuntime: Runtime {
                 config.process.stdin = inputRelay
                 config.process.stdout = outputCapture.stdout
                 config.process.stderr = specification.io.terminal ? nil : outputCapture.stderr
+                if !specification.hostEntries.isEmpty {
+                    var hosts = Hosts.default
+                    hosts.entries.append(contentsOf: specification.hostEntries.map {
+                        Hosts.Entry(ipAddress: $0.address.description, hostnames: $0.hostnames)
+                    })
+                    config.hosts = hosts
+                }
             }
         } catch {
             // `ContainerManager.create` allocates this directory before it
@@ -115,6 +119,12 @@ public actor AppleRuntime: Runtime {
         containers[specification.containerID] = container
         outputCaptures[specification.containerID] = outputCapture
         inputRelays[specification.containerID] = inputRelay
+        if let interface = container.interfaces.first {
+            networkEndpoints[specification.containerID] = RuntimeNetworkEndpoint(
+                address: EngineModel.IPv4Address(value: interface.ipv4Address.address.value),
+                prefixLength: interface.ipv4Address.prefix.length
+            )
+        }
     }
 
     /// Pulls exactly the native ARM64 platform into the shared OCI store.
@@ -283,6 +293,14 @@ public actor AppleRuntime: Runtime {
         outputCaptures.removeValue(forKey: containerID)
         inputRelays.removeValue(forKey: containerID)?.finish()
         execs = execs.filter { $0.value.containerID != containerID }
+        networkEndpoints.removeValue(forKey: containerID)
+    }
+
+    public func networkEndpoint(for containerID: ContainerID) throws -> RuntimeNetworkEndpoint? {
+        guard containers[containerID] != nil else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        return networkEndpoints[containerID]
     }
 
     /// Runs a process to completion, returns its captured output, and removes
@@ -303,6 +321,46 @@ public actor AppleRuntime: Runtime {
             throw error
         }
     }
+}
+
+/// Entitlement-free macOS networking backed by Virtualization.framework's NAT
+/// attachment. It intentionally does not create a vmnet network or program a
+/// host bridge/iptables rule set.
+private struct EntitlementFreeNATNetwork: Network {
+    private let subnet: CIDRv4
+    private let gateway: ContainerizationExtras.IPv4Address
+    private var nextAddress: UInt32
+    private var allocations: [String: ContainerizationExtras.IPv4Address] = [:]
+
+    init() throws {
+        self.subnet = try CIDRv4("192.168.64.0/24")
+        self.gateway = try ContainerizationExtras.IPv4Address("192.168.64.1")
+        self.nextAddress = try ContainerizationExtras.IPv4Address("192.168.64.2").value
+    }
+
+    mutating func createInterface(_ id: String) throws -> (any Interface)? {
+        guard allocations[id] == nil else {
+            throw RuntimeError.duplicateContainer(ContainerID(id))
+        }
+        let address = ContainerizationExtras.IPv4Address(nextAddress)
+        guard subnet.contains(address), address != subnet.upper else {
+            throw RuntimeNetworkError.addressPoolExhausted
+        }
+        nextAddress += 1
+        allocations[id] = address
+        return NATInterface(
+            ipv4Address: try CIDRv4(address, prefix: subnet.prefix),
+            ipv4Gateway: gateway
+        )
+    }
+
+    mutating func releaseInterface(_ id: String) throws {
+        allocations.removeValue(forKey: id)
+    }
+}
+
+private enum RuntimeNetworkError: Error, Sendable {
+    case addressPoolExhausted
 }
 
 private struct PreparedExec {

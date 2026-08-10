@@ -12,15 +12,23 @@ public actor DockerEngine {
     private let images: EngineImageStore
     private let containers: EngineContainerManager
     private let networks: NetworkManager
+    private let portForwarder: PortForwarder
+    private let events: EngineEventBus
+    private var publishedPortRequests: [ContainerID: [PublishedPort]] = [:]
+    private var activePublishedPorts: [ContainerID: [PublishedPort]] = [:]
 
     public init(
         images: EngineImageStore,
         runtime: any Runtime,
-        networks: NetworkManager = NetworkManager()
+        networks: NetworkManager = NetworkManager(),
+        portForwarder: PortForwarder = PortForwarder(),
+        events: EngineEventBus = EngineEventBus()
     ) {
         self.images = images
         self.containers = EngineContainerManager(runtime: runtime)
         self.networks = networks
+        self.portForwarder = portForwarder
+        self.events = events
     }
 
     public func createNetwork(_ request: DockerNetworkCreateRequest) async throws -> DockerNetworkCreateResponse {
@@ -59,6 +67,32 @@ public actor DockerEngine {
         try await networks.remove(network.id)
     }
 
+    public func connectNetwork(_ identifier: String, request: DockerNetworkConnectRequest) async throws {
+        let network = try await networks.resolve(identifier)
+        let containerSelector = try await containers.selector(matching: request.container)
+        let record = try await containers.inspect(containerSelector)
+        let aliases = try (request.endpoint?.aliases ?? []).map(NetworkName.init)
+        let requestedAddress: IPv4Address? = if let rawAddress = request.endpoint?.ipam?.ipv4Address {
+            try IPv4Address(rawAddress)
+        } else {
+            nil
+        }
+        try await networks.attach(
+            containerID: record.id,
+            containerName: record.name,
+            aliases: aliases,
+            requestedAddress: requestedAddress,
+            to: network.id
+        )
+    }
+
+    public func disconnectNetwork(_ identifier: String, request: DockerNetworkDisconnectRequest) async throws {
+        let network = try await networks.resolve(identifier)
+        let selector = try await containers.selector(matching: request.container)
+        let record = try await containers.inspect(selector)
+        try await networks.detach(containerID: record.id, from: network.id)
+    }
+
     public func pull(image rawReference: String, tag: String?) async throws -> DockerImagePullProgress {
         let requested = ImageReference(Self.apply(tag: tag, to: rawReference))
         let image = try await images.pull(requested)
@@ -66,15 +100,8 @@ public actor DockerEngine {
     }
 
     public func create(_ request: DockerContainerCreateRequest, requestedName: String?) async throws -> DockerContainerCreateResponse {
-        // The logical M4 milestone has no guest data plane yet. Keep rejecting
-        // requests whose success would claim that a container address is
-        // reachable when Apple runtime networking is intentionally disabled.
-        // DO NOT REMOVE: waiting for an entitlement-free runtime data plane.
-        guard request.publishedPorts.isEmpty else {
-            throw DockerEngineError.publishedPortsRequireNetworkingDataPlane
-        }
         guard request.networkMode == nil || request.networkMode?.isEmpty == true || request.networkMode == "default" || request.networkMode == "none" else {
-            throw DockerEngineError.networkAttachmentRequiresNetworkingDataPlane
+            throw DockerEngineError.unsupportedNetworkMode(request.networkMode ?? "")
         }
 
         // DO NOT REMOVE: this is the original native-vmnet gate. Uncomment it
@@ -97,22 +124,64 @@ public actor DockerEngine {
         }
         let id = ContainerID(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
         let name = try ContainerName(requestedName ?? "strudel-\(id.rawValue.prefix(12))")
-        let record = try await containers.create(
-            id: id,
-            name: name,
-            image: image,
-            command: command,
-            io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.openStdin)
-        )
+        let network = request.networkMode == "none" ? nil : try await networks.ensureDefaultNetwork()
+        if let network {
+            try await networks.attach(
+                containerID: id,
+                containerName: name,
+                to: network.id
+            )
+        }
+        let hostEntries: [RuntimeHostEntry] = if let network {
+            await runtimeHostEntries(for: network)
+        } else {
+            []
+        }
+        let record: ContainerRecord
+        do {
+            record = try await containers.create(
+                id: id,
+                name: name,
+                image: image,
+                command: command,
+                io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.openStdin),
+                networking: network != nil,
+                hostEntries: hostEntries
+            )
+        } catch {
+            if let network { try? await networks.detach(containerID: id, from: network.id) }
+            throw error
+        }
+        publishedPortRequests[id] = request.publishedPorts
+        do {
+            try await activatePublishedPorts(for: id)
+        } catch {
+            publishedPortRequests.removeValue(forKey: id)
+            try? await containers.remove(.id(id), force: true)
+            if let network { try? await networks.detach(containerID: id, from: network.id) }
+            throw error
+        }
+        await events.publish(EngineEvent(action: .create, containerID: id))
         return DockerContainerCreateResponse(id: record.id.rawValue)
     }
 
     public func start(_ identifier: String) async throws {
-        _ = try await containers.start(try await selector(for: identifier))
+        let selector = try await selector(for: identifier)
+        let record = try await containers.start(selector)
+        do {
+            try await activatePublishedPorts(for: record.id)
+        } catch {
+            _ = try? await containers.stop(selector)
+            throw error
+        }
+        await events.publish(EngineEvent(action: .start, containerID: record.id))
     }
 
     public func stop(_ identifier: String) async throws {
-        _ = try await containers.stop(try await selector(for: identifier))
+        let selector = try await selector(for: identifier)
+        let record = try await containers.stop(selector)
+        await deactivatePublishedPorts(for: record.id)
+        await events.publish(EngineEvent(action: .stop, containerID: record.id))
     }
 
     public func kill(_ identifier: String, signal: DockerSignal) async throws {
@@ -128,7 +197,35 @@ public actor DockerEngine {
     }
 
     public func remove(_ identifier: String, force: Bool) async throws {
-        try await containers.remove(try await selector(for: identifier), force: force)
+        let selector = try await selector(for: identifier)
+        let record = try await containers.inspect(selector)
+        await deactivatePublishedPorts(for: record.id)
+        try await containers.remove(selector, force: force)
+        publishedPortRequests.removeValue(forKey: record.id)
+        for network in await networks.allNetworks() where network.attachments[record.id] != nil {
+            try? await networks.detach(containerID: record.id, from: network.id)
+        }
+        await events.publish(EngineEvent(action: .destroy, containerID: record.id))
+    }
+
+    public func eventStream() async -> AsyncStream<EngineEvent> {
+        await events.subscribe()
+    }
+
+    public func streamEvents(on connection: HTTPConnection) async -> HTTPResponse? {
+        let stream = await eventStream()
+        do {
+            try connection.write(Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".utf8))
+            for await event in stream {
+                var body = try JSONEncoder().encode(event)
+                body.append(0x0a)
+                try connection.write(Self.chunk(body))
+            }
+            try connection.write(Data("0\r\n\r\n".utf8))
+        } catch {
+            // The client closing a streaming events connection is normal.
+        }
+        return nil
     }
 
     public func createExec(_ identifier: String, request: DockerExecCreateRequest) async throws -> DockerExecCreateResponse {
@@ -299,6 +396,43 @@ public actor DockerEngine {
 
     private func selector(for identifier: String) async throws -> ContainerSelector {
         try await containers.selector(matching: identifier)
+    }
+
+    private func activatePublishedPorts(for id: ContainerID) async throws {
+        guard let requests = publishedPortRequests[id], !requests.isEmpty else { return }
+        guard let endpoint = try await containers.networkEndpoint(for: .id(id)) else {
+            throw DockerEngineError.publishedPortsRequireNetworkingDataPlane
+        }
+        var active: [PublishedPort] = []
+        do {
+            for request in requests {
+                active.append(try await portForwarder.publish(request, to: endpoint.address))
+            }
+        } catch {
+            for port in active { await portForwarder.unpublish(port) }
+            throw error
+        }
+        activePublishedPorts[id] = active
+    }
+
+    private func runtimeHostEntries(for network: NetworkRecord) async -> [RuntimeHostEntry] {
+        var entries: [RuntimeHostEntry] = []
+        for attachment in network.attachments.values {
+            guard let endpoint = try? await containers.networkEndpoint(for: .id(attachment.containerID)) else { continue }
+            entries.append(
+                RuntimeHostEntry(
+                    address: endpoint.address,
+                    hostnames: [attachment.containerName.rawValue] + attachment.aliases.map(\.rawValue)
+                )
+            )
+        }
+        return entries
+    }
+
+    private func deactivatePublishedPorts(for id: ContainerID) async {
+        for port in activePublishedPorts.removeValue(forKey: id) ?? [] {
+            await portForwarder.unpublish(port)
+        }
     }
 
     private func networkSummary(from record: NetworkRecord) -> DockerNetworkSummary {
@@ -529,10 +663,8 @@ public enum DockerEngineError: Error, Sendable {
     case unsupportedNetworkIPAMDriver(String)
     case unsupportedNetworkFeature(DockerNetworkFeature)
     case invalidNetworkConfiguration
-    /// The Engine has parsed the request, but no runtime data plane can yet
-    /// make its guest addresses reachable without vmnet.
+    case unsupportedNetworkMode(String)
     case publishedPortsRequireNetworkingDataPlane
-    case networkAttachmentRequiresNetworkingDataPlane
 
     // DO NOT REMOVE: retained names for the original native-vmnet gate.
     // case publishedPortsRequireNetworkRuntime
@@ -606,6 +738,20 @@ public enum DockerEngineRoutes {
             } catch {
                 return dockerResponse(for: error)
             }
+        }
+        await router.register(method: .post, path: "/networks/{id}/connect") { request in
+            do {
+                let connect = try JSONDecoder().decode(DockerNetworkConnectRequest.self, from: request.body)
+                try await engine.connectNetwork(request.pathParameters["id"]!, request: connect)
+                return HTTPResponse(statusCode: 200)
+            } catch { return dockerResponse(for: error) }
+        }
+        await router.register(method: .post, path: "/networks/{id}/disconnect") { request in
+            do {
+                let disconnect = try JSONDecoder().decode(DockerNetworkDisconnectRequest.self, from: request.body)
+                try await engine.disconnectNetwork(request.pathParameters["id"]!, request: disconnect)
+                return HTTPResponse(statusCode: 200)
+            } catch { return dockerResponse(for: error) }
         }
         await router.register(method: .post, path: "/images/create") { request in
             do {
@@ -708,7 +854,11 @@ public enum DockerEngineRoutes {
         await router.register(method: .get, path: "/containers/json") { request in
             .json(value: await engine.list(includeStopped: request.boolQueryValue(named: "all")))
         }
+        await router.registerStreaming(method: .get, path: "/events") { _, connection in
+            await engine.streamEvents(on: connection)
+        }
     }
+
 }
 
 private extension HTTPRequest {
@@ -758,15 +908,16 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         .json(status: 400, value: DockerError("network feature \(feature.message) is not supported"))
     case DockerEngineError.invalidNetworkConfiguration, NetworkNameError.invalid, IPv4AddressError.invalid, IPv4SubnetError.invalid, IPv4SubnetError.hostBitsSet:
         .json(status: 400, value: DockerError("invalid network configuration"))
+    case DockerEngineError.unsupportedNetworkMode(let mode):
+        .json(status: 400, value: DockerError("network mode " + mode + " is not supported"))
     case DockerEngineError.publishedPortsRequireNetworkingDataPlane:
         .json(status: 400, value: DockerError("published ports require a runtime networking data plane"))
-    case DockerEngineError.networkAttachmentRequiresNetworkingDataPlane:
-        .json(status: 400, value: DockerError("container network attachment requires a runtime networking data plane"))
-    // DO NOT REMOVE: retained response mappings for the original native-vmnet gate.
-    // case DockerEngineError.publishedPortsRequireNetworkRuntime:
-    //     .json(status: 400, value: DockerError("published ports require native vmnet networking"))
-    // case DockerEngineError.networkAttachmentRequiresNetworkRuntime:
-    //     .json(status: 400, value: DockerError("container network attachment requires native vmnet networking"))
+    case PortForwarderError.unsupportedTransport(let transport):
+        .json(status: 400, value: DockerError("published transport " + transport.rawValue + " is not supported"))
+    case PortForwarderError.hostPortInUse(let port):
+        .json(status: 409, value: DockerError("port " + String(port) + " is already allocated"))
+    case PortForwarderError.invalidContainerPort, PortForwarderError.listenerDidNotBind:
+        .json(status: 400, value: DockerError("invalid published port"))
     case DockerContainerAPIError.invalidPortBinding:
         .json(status: 400, value: DockerError("invalid port binding"))
     case DockerContainerAPIError.unsupportedPublishedHostAddress(let address):

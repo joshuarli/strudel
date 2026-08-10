@@ -91,7 +91,7 @@ func dockerNetworkRoutesRejectUnsupportedConfigurationWithoutCreatingNetwork() a
 }
 
 @Test
-func containerCreateRejectsPublishedPortsUntilNetworkingDataPlaneExists() async throws {
+func containerCreateStillRequiresAnExistingImageBeforePublishingPorts() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
         images: EngineImageStore(nativeStore: .default),
@@ -106,9 +106,9 @@ func containerCreateRejectsPublishedPortsUntilNetworkingDataPlaneExists() async 
             body: Data("{\"Image\":\"missing\",\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}]}}}".utf8)
         )
     )
-    #expect(response.statusCode == 400)
+    #expect(response.statusCode == 404)
     let error = try #require(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
-    #expect(error["message"] as? String == "published ports require a runtime networking data plane")
+    #expect(error["message"] as? String == "No such image: docker.io/library/missing:latest")
 }
 
 private struct UnavailableRuntime: Runtime {

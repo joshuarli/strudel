@@ -6,17 +6,44 @@ public struct RuntimeSpecification: Sendable, Equatable {
     public let image: ImageReference
     public let command: [String]
     public let io: ContainerIOConfiguration
+    public let networking: Bool
+    public let hostEntries: [RuntimeHostEntry]
 
     public init(
         containerID: ContainerID,
         image: ImageReference,
         command: [String],
-        io: ContainerIOConfiguration = ContainerIOConfiguration()
+        io: ContainerIOConfiguration = ContainerIOConfiguration(),
+        networking: Bool = true,
+        hostEntries: [RuntimeHostEntry] = []
     ) {
         self.containerID = containerID
         self.image = image
         self.command = command
         self.io = io
+        self.networking = networking
+        self.hostEntries = hostEntries
+    }
+}
+
+/// A typed `/etc/hosts` entry requested by the Engine for a native container.
+public struct RuntimeHostEntry: Sendable, Equatable {
+    public let address: IPv4Address
+    public let hostnames: [String]
+
+    public init(address: IPv4Address, hostnames: [String]) {
+        self.address = address
+        self.hostnames = hostnames
+    }
+}
+
+public struct RuntimeNetworkEndpoint: Sendable, Equatable {
+    public let address: IPv4Address
+    public let prefixLength: UInt8
+
+    public init(address: IPv4Address, prefixLength: UInt8 = 24) {
+        self.address = address
+        self.prefixLength = prefixLength
     }
 }
 
@@ -59,6 +86,14 @@ public protocol Runtime: Sendable {
     func resizeExec(_ id: ExecID, to size: RuntimeTerminalSize) async throws
     func stop(_ containerID: ContainerID) async throws
     func destroy(_ containerID: ContainerID) async throws
+    func networkEndpoint(for containerID: ContainerID) async throws -> RuntimeNetworkEndpoint?
+}
+
+public extension Runtime {
+    func networkEndpoint(for containerID: ContainerID) async throws -> RuntimeNetworkEndpoint? {
+        _ = containerID
+        return nil
+    }
 }
 
 public enum RuntimeError: Error, Equatable, Sendable {
