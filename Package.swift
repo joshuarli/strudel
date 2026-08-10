@@ -41,7 +41,7 @@ let package = Package(
         ),
         .target(
             name: "EngineAPI",
-            dependencies: ["EngineModel", "StrudelSystem", "Volumes"],
+            dependencies: ["Build", "EngineModel", "StrudelSystem", "Volumes"],
             path: "Sources/EngineAPI",
             swiftSettings: swift6Settings + releaseSettings
         ),
@@ -65,13 +65,24 @@ let package = Package(
             dependencies: [
                 "EngineModel",
                 .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationArchive", package: "containerization"),
             ],
             path: "Sources/Images",
             swiftSettings: swift6Settings + releaseSettings
         ),
         .target(
             name: "Engine",
-            dependencies: ["EngineAPI", "EngineModel", "Images", "Networking", "Runtime", "State", "Volumes"],
+            dependencies: [
+                "Build",
+                "EngineAPI",
+                "EngineModel",
+                "Images",
+                "Networking",
+                "Runtime",
+                "State",
+                "Volumes",
+                .product(name: "ContainerizationArchive", package: "containerization"),
+            ],
             path: "Sources/Engine",
             swiftSettings: swift6Settings + releaseSettings
         ),
@@ -95,7 +106,13 @@ let package = Package(
         ),
         .target(
             name: "Build",
-            dependencies: ["EngineModel", "StrudelSystem"],
+            dependencies: [
+                "EngineModel",
+                "StrudelSystem",
+                .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationExtras", package: "containerization"),
+                .product(name: "ContainerizationOS", package: "containerization"),
+            ],
             path: "Sources/Build",
             swiftSettings: swift6Settings + releaseSettings
         ),

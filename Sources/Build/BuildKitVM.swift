@@ -1,3 +1,4 @@
+import EngineModel
 import Foundation
 
 public enum BuildKitVMState: Codable, Equatable, Sendable {
@@ -96,8 +97,8 @@ public enum BuildKitTransportUnavailableReason: String, Codable, Equatable, Send
 }
 
 public enum BuildKitBuildUnavailableReason: String, Codable, Equatable, Sendable {
-    /// The M7 remote backend is the prerequisite for this boundary; Engine API
-    /// request forwarding and image-store handoff belong to later milestones.
+    /// Retained for hosts that deliberately construct the unavailable test
+    /// adapter instead of the Containerization-backed guest runtime.
     case engineBuildIntegrationPending
 }
 
@@ -107,5 +108,6 @@ public enum BuildKitError: Error, Equatable, Sendable {
     case transportUnavailable(BuildKitTransportUnavailableReason)
     case runtimeReturnedUnexpectedGuest(expected: BuildKitVMIdentifier, actual: BuildKitVMIdentifier)
     case bridgeReturnedUnexpectedEndpoints
+    case buildResultReferenceMismatch(expected: ImageReference, actual: ImageReference)
     case buildUnavailable(BuildKitBuildUnavailableReason)
 }

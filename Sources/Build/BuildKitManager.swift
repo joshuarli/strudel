@@ -138,20 +138,46 @@ public actor BuildKitManager {
         try vm.transition(to: .stopped)
     }
 
-    /// M7 establishes the typed request and transport prerequisites. Actual
-    /// Engine API-to-BuildKit request forwarding and image loading are a later
-    /// contract, so this method always reports that capability explicitly.
-    public func build(context: URL, tag: ImageReference) async throws {
-        let request = try BuildKitBuildRequest(contextDirectory: context, image: tag)
-        try await build(request)
+    public func startIfNeeded() async throws {
+        switch vm.state {
+        case .running:
+            return
+        case .stopped, .failed:
+            // A failed start may have left a guest or relay that was not
+            // cleanly reclaimed. `start` retries only when its ownership is
+            // empty; otherwise it preserves the failed state for `stop` to
+            // finish the cleanup rather than creating a second guest.
+            try await start()
+        default:
+            throw BuildKitError.invalidOperation(.start, state: vm.state)
+        }
     }
 
-    public func build(_ request: BuildKitBuildRequest) async throws {
+    /// Runs a validated Engine build request through the active guest and
+    /// returns its file-backed OCI result. Importing that result remains an
+    /// Engine image-store concern, keeping BuildKit's solver out of Swift.
+    public func build(context: URL, tag: ImageReference) async throws -> BuildKitBuildResult {
+        let request = try BuildKitBuildRequest(contextDirectory: context, image: tag)
+        return try await build(request)
+    }
+
+    public func build(_ request: BuildKitBuildRequest) async throws -> BuildKitBuildResult {
         guard case .running = vm.state else {
             throw BuildKitError.invalidOperation(.build, state: vm.state)
         }
         try request.validateContextExists()
-        throw BuildKitError.buildUnavailable(.engineBuildIntegrationPending)
+        let result = try await runtime.build(request, configuration: configuration)
+        guard result.image == request.image.canonicalDockerReference() else {
+            throw BuildKitError.buildResultReferenceMismatch(
+                expected: request.image.canonicalDockerReference(),
+                actual: result.image
+            )
+        }
+        return result
+    }
+
+    public func discard(_ result: BuildKitBuildResult) async throws {
+        try await runtime.discard(result)
     }
 
     private func markFailed(after error: Error) throws {

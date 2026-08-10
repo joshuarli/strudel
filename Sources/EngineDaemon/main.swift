@@ -1,6 +1,7 @@
 import EngineAPI
 import Engine
 import EngineModel
+import Build
 import Images
 import Runtime
 import State
@@ -50,8 +51,51 @@ struct EngineDaemon {
             let images = EngineImageStore(nativeStore: await runtime.imageStore())
             let stateStore = StateStore(rootURL: stateRoot)
             let volumes = VolumeManager(rootURL: stateRoot.appendingPathComponent("volumes", isDirectory: true))
-            let engine = DockerEngine(images: images, runtime: runtime, volumes: volumes, stateStore: stateStore)
+            let buildKitStateRoot = stateRoot.appendingPathComponent("buildkit", isDirectory: true)
+            let buildKitSocket = try BuildKitSocketPath(
+                path: buildKitStateRoot.appendingPathComponent("public.sock").path
+            )
+            let buildKitStateDirectory = try BuildKitStateDirectory(directory: buildKitStateRoot)
+            let buildKitConfiguration: BuildKitConfiguration
+            if let persisted = try? await stateStore.loadBuildKitConfiguration() {
+                buildKitConfiguration = persisted
+            } else {
+                buildKitConfiguration = BuildKitConfiguration(
+                    identifier: try BuildKitVMIdentifier("strudel-buildkit"),
+                    publicSocket: buildKitSocket,
+                    stateDirectory: buildKitStateDirectory
+                )
+            }
+            try await stateStore.saveBuildKitConfiguration(buildKitConfiguration)
+            try FileManager.default.createDirectory(
+                at: buildKitConfiguration.publicSocket.url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let buildKitRuntime = try ContainerizationBuildKitGuestRuntime(kernelURL: URL(fileURLWithPath: kernelPath))
+            let buildKit = try BuildKitManager(
+                configuration: buildKitConfiguration,
+                runtime: buildKitRuntime,
+                bridge: UnixSocketBuildKitTransportBridge()
+            )
+            let engine = DockerEngine(
+                images: images,
+                runtime: runtime,
+                volumes: volumes,
+                buildKit: buildKit,
+                stateStore: stateStore
+            )
             try await engine.recover()
+            do {
+                // Keep the remote Buildx endpoint available as soon as the
+                // daemon socket is advertised. A failed image pull or guest
+                // launch remains observable in the manager and can be
+                // retried by the Engine build route.
+                try await buildKit.start()
+            } catch {
+                FileHandle.standardError.write(
+                    Data("strudel: BuildKit backend unavailable: \(error)\n".utf8)
+                )
+            }
             await DockerEngineRoutes.register(on: router, engine: engine)
         }
         let server = HTTPServer(socketPath: socketPath, router: router)

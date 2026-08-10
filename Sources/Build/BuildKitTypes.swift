@@ -217,17 +217,41 @@ public struct BuildKitConfiguration: Codable, Equatable, Sendable {
     public let publicSocket: BuildKitSocketPath
     public let stateDirectory: BuildKitStateDirectory
     public let architecture: BuildKitGuestArchitecture
+    public let image: ImageReference
+
+    public static let defaultImage = ImageReference("docker.io/moby/buildkit:rootless")
 
     public init(
         identifier: BuildKitVMIdentifier,
         publicSocket: BuildKitSocketPath,
         stateDirectory: BuildKitStateDirectory,
-        architecture: BuildKitGuestArchitecture = .arm64
+        architecture: BuildKitGuestArchitecture = .arm64,
+        image: ImageReference = BuildKitConfiguration.defaultImage
     ) {
         self.identifier = identifier
         self.publicSocket = publicSocket
         self.stateDirectory = stateDirectory
         self.architecture = architecture
+        self.image = image.canonicalDockerReference()
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            identifier: try values.decode(BuildKitVMIdentifier.self, forKey: .identifier),
+            publicSocket: try values.decode(BuildKitSocketPath.self, forKey: .publicSocket),
+            stateDirectory: try values.decode(BuildKitStateDirectory.self, forKey: .stateDirectory),
+            architecture: try values.decodeIfPresent(BuildKitGuestArchitecture.self, forKey: .architecture) ?? .arm64,
+            image: try values.decodeIfPresent(ImageReference.self, forKey: .image) ?? Self.defaultImage
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case identifier
+        case publicSocket
+        case stateDirectory
+        case architecture
+        case image
     }
 
     public var publicEndpoint: BuildKitRemoteEndpoint {
@@ -235,14 +259,58 @@ public struct BuildKitConfiguration: Codable, Equatable, Sendable {
     }
 }
 
-/// A typed build request reserved for the future Engine build surface. M7
-/// establishes the request boundary but intentionally does not execute it;
-/// Dockerfile parsing and solving remain BuildKit responsibilities.
+/// A Dockerfile path relative to the build context. Keeping this separate from
+/// an arbitrary filesystem path prevents a query parameter from escaping the
+/// extracted context or accidentally selecting a host file.
+public struct BuildKitDockerfilePath: Equatable, Sendable, Codable {
+    public let rawValue: String
+
+    public static let `default` = BuildKitDockerfilePath(rawValue: "Dockerfile")
+
+    private init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(from decoder: any Decoder) throws {
+        try self.init(decoder.singleValueContainer().decode(String.self))
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+
+    public init(_ rawValue: String) throws {
+        guard !rawValue.isEmpty,
+              !rawValue.contains("\0"),
+              !rawValue.hasPrefix("/"),
+              rawValue.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy({ $0 != "." && $0 != ".." && !$0.isEmpty }) else {
+            throw BuildKitBuildRequestError.invalidDockerfilePath
+        }
+        self.rawValue = rawValue
+    }
+}
+
+/// A typed build request. Dockerfile parsing, frontend options, and solving
+/// remain BuildKit responsibilities; this value only carries the validated
+/// context and the Engine API's frontend selections to the guest.
 public struct BuildKitBuildRequest: Equatable, Sendable {
     public let contextDirectory: URL
     public let image: ImageReference
+    public let dockerfile: BuildKitDockerfilePath
+    public let buildArguments: [String: String]
+    public let target: String?
+    public let noCache: Bool
 
-    public init(contextDirectory: URL, image: ImageReference) throws {
+    public init(
+        contextDirectory: URL,
+        image: ImageReference,
+        dockerfile: BuildKitDockerfilePath = .default,
+        buildArguments: [String: String] = [:],
+        target: String? = nil,
+        noCache: Bool = false
+    ) throws {
         guard contextDirectory.isFileURL,
               contextDirectory.host == nil,
               contextDirectory.query == nil,
@@ -258,8 +326,20 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
         guard !image.rawValue.isEmpty else {
             throw BuildKitBuildRequestError.imageReferenceIsEmpty
         }
+        guard buildArguments.keys.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }) else {
+            throw BuildKitBuildRequestError.invalidBuildArgument
+        }
+        if let target {
+            guard !target.isEmpty, !target.contains("\0") else {
+                throw BuildKitBuildRequestError.invalidBuildTarget
+            }
+        }
         self.contextDirectory = contextDirectory
         self.image = image
+        self.dockerfile = dockerfile
+        self.buildArguments = buildArguments
+        self.target = target
+        self.noCache = noCache
     }
 
     public func validateContextExists(fileManager: FileManager = .default) throws {
@@ -278,6 +358,27 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
     }
 }
 
+/// A build result is deliberately a file-backed OCI archive. The Engine can
+/// stream/import it into its native OCI image store without putting the image
+/// contents into a Swift `Data` value.
+public struct BuildKitBuildResult: Equatable, Sendable {
+    public let image: ImageReference
+    public let ociArchive: URL
+
+    public init(image: ImageReference, ociArchive: URL) throws {
+        guard ociArchive.isFileURL,
+              ociArchive.host == nil,
+              ociArchive.query == nil,
+              ociArchive.fragment == nil,
+              ociArchive.path.hasPrefix("/"),
+              !ociArchive.path.contains("\0") else {
+            throw BuildKitBuildRequestError.outputIsNotAFileURL
+        }
+        self.image = image.canonicalDockerReference()
+        self.ociArchive = ociArchive
+    }
+}
+
 public enum BuildKitBuildRequestError: Error, Equatable, Sendable {
     case contextIsNotAFileURL
     case contextIsNotAbsolute
@@ -285,4 +386,8 @@ public enum BuildKitBuildRequestError: Error, Equatable, Sendable {
     case contextDoesNotExist
     case contextIsNotDirectory
     case imageReferenceIsEmpty
+    case invalidDockerfilePath
+    case invalidBuildArgument
+    case invalidBuildTarget
+    case outputIsNotAFileURL
 }

@@ -44,8 +44,14 @@ The implemented Engine surface covers native ARM64 image pulls, container
 lifecycle, logs, exec, TCP publication, logical bridge networks, bind mounts,
 named volumes, health state, events, recovery metadata, and native stats.
 
-BuildKit remains an explicit capability boundary. The repository contains the
-typed BuildKit VM state machine and Unix transport bridge, but does not contain
-a Linux BuildKit guest/kernel artifact or a BuildKit image handoff adapter.
-Until those are provisioned, `/build` and `/build/prune` return Docker-compatible
-`501 Not Implemented` errors; the daemon does not report a build as successful.
+BuildKit runs as a separate rootless ARM64 guest using the official
+`docker.io/moby/buildkit:rootless` image. `ContainerizationBuildKitGuestRuntime`
+uses an entitlement-free NAT interface, shared workspace/cache directories, and
+a host Unix-socket relay. The daemon starts this backend when `--kernel` is
+provided, so Buildx's `remote` driver can use the persisted socket under the
+state directory. Docker `/build` extracts the request tar, forwards Dockerfile
+options and build arguments to BuildKit, then imports its OCI output into the
+same native image store used by `docker run`.
+
+`/build/prune` remains unsupported; the persistent BuildKit cache is owned by
+the dedicated guest and is not silently discarded by the Engine.

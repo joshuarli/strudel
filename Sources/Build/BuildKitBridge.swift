@@ -70,6 +70,11 @@ public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
         guard listeners[handle] == nil else {
             throw BuildKitTransportBridgeError.alreadyListening(listeningPath)
         }
+        // A daemon crash can leave the pathname behind even though no relay
+        // owns the descriptor. Remove only this adapter's documented endpoint
+        // before binding; active listeners are tracked in `listeners` and are
+        // rejected above within this process.
+        try? FileManager.default.removeItem(at: listeningPath.url)
         let descriptor = unsafe listeningPath.path.withCString { path in
             unsafe strudel_unix_socket_listen(path, 0o600)
         }
@@ -156,6 +161,26 @@ public enum BuildKitTransportBridgeError: Error, Equatable, Sendable {
 public protocol BuildKitGuestRuntime: Sendable {
     func start(configuration: BuildKitConfiguration) async throws -> BuildKitGuest
     func stop(_ guest: BuildKitGuest) async throws
+    func build(
+        _ request: BuildKitBuildRequest,
+        configuration: BuildKitConfiguration
+    ) async throws -> BuildKitBuildResult
+    func discard(_ result: BuildKitBuildResult) async throws
+}
+
+public extension BuildKitGuestRuntime {
+    func build(
+        _ request: BuildKitBuildRequest,
+        configuration: BuildKitConfiguration
+    ) async throws -> BuildKitBuildResult {
+        _ = request
+        _ = configuration
+        throw BuildKitError.buildUnavailable(.engineBuildIntegrationPending)
+    }
+
+    func discard(_ result: BuildKitBuildResult) async throws {
+        _ = result
+    }
 }
 
 /// Explicit capability boundary used until a signed/provisioned Linux

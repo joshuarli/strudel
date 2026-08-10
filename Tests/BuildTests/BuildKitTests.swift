@@ -46,6 +46,35 @@ func buildKitConfigurationRejectsInvalidIdentifiersAndPreservesTypedPaths() thro
 }
 
 @Test
+func buildKitBuildRequestKeepsDockerfileAndFrontendOptionsTyped() throws {
+    let context = FileManager.default.temporaryDirectory
+        .appendingPathComponent("strudel-buildkit-request-" + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: context, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: context) }
+
+    let dockerfile = try BuildKitDockerfilePath("docker/Dockerfile.release")
+    let request = try BuildKitBuildRequest(
+        contextDirectory: context,
+        image: ImageReference("example/app:latest"),
+        dockerfile: dockerfile,
+        buildArguments: ["VERSION": "1.2.3"],
+        target: "runtime",
+        noCache: true
+    )
+    #expect(request.dockerfile == dockerfile)
+    #expect(request.buildArguments == ["VERSION": "1.2.3"])
+    #expect(request.target == "runtime")
+    #expect(request.noCache)
+
+    #expect(throws: BuildKitBuildRequestError.invalidDockerfilePath) {
+        _ = try BuildKitDockerfilePath("../Dockerfile")
+    }
+    #expect(throws: BuildKitBuildRequestError.invalidDockerfilePath) {
+        _ = try BuildKitDockerfilePath("/tmp/Dockerfile")
+    }
+}
+
+@Test
 func buildKitVMAllowsOnlyExplicitLifecycleTransitions() throws {
     let configuration = try makeConfiguration()
     var vm = try BuildKitVM(configuration: configuration)
