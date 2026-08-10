@@ -34,12 +34,27 @@ public actor AppleRuntime: Runtime {
             throw AppleRuntimeError.kernelNotFound(kernelURL)
         }
 
+        // The entitlement-free M4 milestone intentionally constructs no
+        // Containerization network here. Containers remain runnable for the
+        // lifecycle work, while the Engine's logical network state is tested
+        // independently from guest packet reachability.
+        // DO NOT REMOVE: waiting for an entitlement-free runtime data plane.
         manager = try await ContainerManager(
             kernel: Kernel(path: kernelURL, platform: .linuxArm),
             initfsReference: initfsReference,
             root: stateRoot,
             network: nil
         )
+
+        // DO NOT REMOVE: this is the deferred native-vmnet backend. It needs
+        // an Apple-authorized com.apple.vm.networking profile before it can be
+        // enabled on this Mac.
+        // manager = try await ContainerManager(
+        //     kernel: Kernel(path: kernelURL, platform: .linuxArm),
+        //     initfsReference: initfsReference,
+        //     root: stateRoot,
+        //     network: try VmnetNetwork()
+        // )
     }
 
     public func prepare(_ specification: RuntimeSpecification) async throws {
@@ -73,6 +88,8 @@ public actor AppleRuntime: Runtime {
                 specification.containerID.rawValue,
                 image: image,
                 rootfsSizeInBytes: 1_073_741_824,
+                // DO NOT REMOVE: networking stays disabled until an
+                // entitlement-free runtime data plane is implemented.
                 networking: false
             ) { config in
                 config.cpus = 1

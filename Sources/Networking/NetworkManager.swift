@@ -117,8 +117,9 @@ public actor NetworkManager {
 
     private func nextDefaultSubnet() throws -> IPv4Subnet {
         // The default pool is private Engine address space, not a claim about
-        // host routing. Once vmnet is activated, its configured subnet is
-        // validated against this same record before a VM interface is created.
+        // host routing. A future runtime data plane—vmnet or entitlement-free—
+        // must validate its configured subnet against this record before a VM
+        // interface is created.
         for thirdOctet in UInt32(0)...UInt32(255) {
             let address = IPv4Address(value: (10 << 24) | (88 << 16) | (thirdOctet << 8))
             let candidate = try IPv4Subnet(network: address, prefixLength: 24)

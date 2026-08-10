@@ -91,7 +91,7 @@ func dockerNetworkRoutesRejectUnsupportedConfigurationWithoutCreatingNetwork() a
 }
 
 @Test
-func containerCreateRejectsPublishedPortsUntilNativeNetworkingIsActivated() async throws {
+func containerCreateRejectsPublishedPortsUntilNetworkingDataPlaneExists() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
         images: EngineImageStore(nativeStore: .default),
@@ -108,7 +108,7 @@ func containerCreateRejectsPublishedPortsUntilNativeNetworkingIsActivated() asyn
     )
     #expect(response.statusCode == 400)
     let error = try #require(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
-    #expect(error["message"] as? String == "published ports require native vmnet networking")
+    #expect(error["message"] as? String == "published ports require a runtime networking data plane")
 }
 
 private struct UnavailableRuntime: Runtime {

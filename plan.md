@@ -583,11 +583,25 @@ The daemon must recover cleanly after abrupt termination.
 
 # 10. Networking
 
-Networking is a first-class performance component.
+Networking is a first-class performance component, but it has two separate
+contracts in Strudel:
 
-Use Apple Containerization's native VM networking primitives rather than recreating Docker's Linux bridge/iptables architecture.
+1. the entitlement-free Engine control plane, which owns Docker network
+   objects, membership, IPAM, aliases, and service discovery; and
+2. a runtime data plane, which makes those addresses reachable between guest
+   VMs and from the host.
 
-Apple Containerization supports dedicated IP addresses for container VMs.
+The control plane must not depend on the availability of Apple's restricted
+`com.apple.vm.networking` entitlement. It is useful and testable on its own,
+and it is the source of truth that a future data-plane backend consumes.
+
+Prefer Apple's entitlement-free Virtualization networking attachments or a
+narrow userspace adapter for the runtime data plane. Do not recreate Docker's
+Linux bridge/iptables architecture merely to satisfy the host-side API.
+
+Apple Containerization supports dedicated IP addresses for container VMs, but
+the current Strudel runtime deliberately starts without a guest network
+interface until an entitlement-free data-plane backend is wired in.
 
 The Engine layer must provide Docker semantics on top:
 
@@ -612,6 +626,11 @@ must work by service/container network alias.
 Implement a minimal DNS/service-discovery layer if Containerization does not provide the required semantics directly.
 
 Network identity should be deterministic for the lifetime of a network attachment.
+
+The native vmnet implementation remains a possible future backend, not a
+prerequisite for the Engine control plane. Keep any deferred vmnet wiring
+clearly marked in code; it must not be silently replaced by a fake successful
+network attachment.
 
 ### Published ports
 
@@ -984,22 +1003,41 @@ behave correctly.
 
 ---
 
-## M4 — Networking
+## M4 — Logical Networking
 
-Implement:
+Implement the entitlement-free networking control plane:
 
 ```text
 network create
-network attach
-container DNS
-TCP port publishing
+network list
+network inspect
+typed network attach/detach state
+IPAM
+service aliases and DNS resolution
 ```
 
 Gate:
 
-Two containers on the same logical Docker network communicate by alias/name.
+Network records, membership invariants, deterministic addresses, aliases, and
+DNS answers are observable through typed Engine behavior and focused tests.
 
+The live guest-to-guest and host-to-guest traffic gate is deferred until an
+entitlement-free runtime data plane exists. It is not claimed by M4:
+
+```text
+Two containers on the same logical Docker network communicate by alias/name.
 Host can access a published container port.
+```
+
+TCP port parsing and the loopback forwarder remain implemented and tested in
+isolation, but published ports continue to be rejected by the Engine until a
+runtime can make the allocated guest address reachable.
+
+<!--
+DO NOT REMOVE: this is the original native-vmnet M4 gate. It is retained as a
+future integration target, but it is not a prerequisite for the logical M4
+milestone while this Mac has no authorized com.apple.vm.networking profile.
+-->
 
 ---
 

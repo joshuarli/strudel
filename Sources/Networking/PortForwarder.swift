@@ -2,9 +2,13 @@ import EngineModel
 import Foundation
 import Network
 
-/// Owns loopback-only TCP listeners that relay to guest network addresses.
+/// Owns loopback-only TCP listeners that relay to reachable guest addresses.
 /// The listener binds exclusively to `127.0.0.1`, matching M4's published
 /// port contract without exposing the Docker daemon's workloads on a LAN.
+///
+/// The forwarding primitive is intentionally usable without vmnet; the
+/// destination is only meaningful once a runtime data plane makes it reachable.
+/// DO NOT REMOVE: this is the preserved host-side seam for that future backend.
 public actor PortForwarder {
     private let queue = DispatchQueue(label: "dev.strudel.port-forwarder")
     private var listeners: [PublishedPort: NWListener] = [:]

@@ -66,12 +66,27 @@ public actor DockerEngine {
     }
 
     public func create(_ request: DockerContainerCreateRequest, requestedName: String?) async throws -> DockerContainerCreateResponse {
+        // The logical M4 milestone has no guest data plane yet. Keep rejecting
+        // requests whose success would claim that a container address is
+        // reachable when Apple runtime networking is intentionally disabled.
+        // DO NOT REMOVE: waiting for an entitlement-free runtime data plane.
         guard request.publishedPorts.isEmpty else {
-            throw DockerEngineError.publishedPortsRequireNetworkRuntime
+            throw DockerEngineError.publishedPortsRequireNetworkingDataPlane
         }
         guard request.networkMode == nil || request.networkMode?.isEmpty == true || request.networkMode == "default" || request.networkMode == "none" else {
-            throw DockerEngineError.networkAttachmentRequiresNetworkRuntime
+            throw DockerEngineError.networkAttachmentRequiresNetworkingDataPlane
         }
+
+        // DO NOT REMOVE: this is the original native-vmnet gate. Uncomment it
+        // only when the runtime below is backed by an authorized native
+        // network, or replace it with the entitlement-free backend's contract.
+        // guard request.publishedPorts.isEmpty else {
+        //     throw DockerEngineError.publishedPortsRequireNetworkRuntime
+        // }
+        // guard request.networkMode == nil || request.networkMode?.isEmpty == true || request.networkMode == "default" || request.networkMode == "none" else {
+        //     throw DockerEngineError.networkAttachmentRequiresNetworkRuntime
+        // }
+
         let image = ImageReference(request.image).canonicalDockerReference()
         guard try await images.image(for: image) != nil else {
             throw DockerEngineError.imageNotFound(image)
@@ -514,8 +529,14 @@ public enum DockerEngineError: Error, Sendable {
     case unsupportedNetworkIPAMDriver(String)
     case unsupportedNetworkFeature(DockerNetworkFeature)
     case invalidNetworkConfiguration
-    case publishedPortsRequireNetworkRuntime
-    case networkAttachmentRequiresNetworkRuntime
+    /// The Engine has parsed the request, but no runtime data plane can yet
+    /// make its guest addresses reachable without vmnet.
+    case publishedPortsRequireNetworkingDataPlane
+    case networkAttachmentRequiresNetworkingDataPlane
+
+    // DO NOT REMOVE: retained names for the original native-vmnet gate.
+    // case publishedPortsRequireNetworkRuntime
+    // case networkAttachmentRequiresNetworkRuntime
 }
 
 public enum DockerNetworkFeature: Sendable, Equatable {
@@ -737,10 +758,15 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         .json(status: 400, value: DockerError("network feature \(feature.message) is not supported"))
     case DockerEngineError.invalidNetworkConfiguration, NetworkNameError.invalid, IPv4AddressError.invalid, IPv4SubnetError.invalid, IPv4SubnetError.hostBitsSet:
         .json(status: 400, value: DockerError("invalid network configuration"))
-    case DockerEngineError.publishedPortsRequireNetworkRuntime:
-        .json(status: 400, value: DockerError("published ports require native vmnet networking"))
-    case DockerEngineError.networkAttachmentRequiresNetworkRuntime:
-        .json(status: 400, value: DockerError("container network attachment requires native vmnet networking"))
+    case DockerEngineError.publishedPortsRequireNetworkingDataPlane:
+        .json(status: 400, value: DockerError("published ports require a runtime networking data plane"))
+    case DockerEngineError.networkAttachmentRequiresNetworkingDataPlane:
+        .json(status: 400, value: DockerError("container network attachment requires a runtime networking data plane"))
+    // DO NOT REMOVE: retained response mappings for the original native-vmnet gate.
+    // case DockerEngineError.publishedPortsRequireNetworkRuntime:
+    //     .json(status: 400, value: DockerError("published ports require native vmnet networking"))
+    // case DockerEngineError.networkAttachmentRequiresNetworkRuntime:
+    //     .json(status: 400, value: DockerError("container network attachment requires native vmnet networking"))
     case DockerContainerAPIError.invalidPortBinding:
         .json(status: 400, value: DockerError("invalid port binding"))
     case DockerContainerAPIError.unsupportedPublishedHostAddress(let address):
