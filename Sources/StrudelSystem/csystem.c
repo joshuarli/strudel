@@ -46,7 +46,20 @@ int strudel_unix_socket_listen(const char *path, int mode) {
 }
 
 int strudel_unix_socket_accept(int listener) {
-    return accept(listener, NULL, NULL);
+    int client = accept(listener, NULL, NULL);
+    if (client < 0) {
+        return -1;
+    }
+
+    // A Docker attach client can disconnect while a workload is still writing.
+    // Convert that condition to EPIPE for Swift to handle instead of allowing
+    // SIGPIPE to terminate the daemon process.
+    int enabled = 1;
+    if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) {
+        close(client);
+        return -1;
+    }
+    return client;
 }
 
 ssize_t strudel_socket_read(int descriptor, void *buffer, size_t count) {

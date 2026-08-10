@@ -58,10 +58,8 @@ public actor AppleRuntime: Runtime {
         // `networking: false`; therefore this operation does not mutate shared
         // network allocation state before the updated manager is stored back.
         var manager = manager
-        let image = try await manager.imageStore.pull(
-            reference: specification.image.rawValue,
-            platform: .current
-        )
+        let imageReference = specification.image.canonicalDockerReference()
+        let image = try await manager.imageStore.get(reference: imageReference.rawValue)
         let runtimeDirectory = manager.imageStore.path
             .appendingPathComponent("containers", isDirectory: true)
             .appendingPathComponent(specification.containerID.rawValue, isDirectory: true)
@@ -95,6 +93,20 @@ public actor AppleRuntime: Runtime {
         outputCaptures[specification.containerID] = outputCapture
     }
 
+    /// Pulls exactly the native ARM64 platform into the shared OCI store.
+    /// Container preparation intentionally never calls this fallback path.
+    @discardableResult
+    public func pull(_ reference: ImageReference) async throws -> ImageRecord {
+        let image = try await manager.imageStore.pull(reference: reference.rawValue, platform: .current)
+        return ImageRecord(reference: ImageReference(image.reference), digest: image.digest, architecture: .arm64)
+    }
+
+    /// Vends the one image store shared by Engine image operations and runtime
+    /// preparation. `Containerization.ImageStore` is itself an actor.
+    public func imageStore() -> Containerization.ImageStore {
+        manager.imageStore
+    }
+
     public func start(_ containerID: ContainerID) async throws {
         guard let container = containers[containerID] else {
             throw RuntimeError.containerNotFound(containerID)
@@ -113,6 +125,16 @@ public actor AppleRuntime: Runtime {
         }
         try await container.stop()
         running.remove(containerID)
+    }
+
+    public func wait(_ containerID: ContainerID) async throws -> ProcessOutput {
+        guard let container = containers[containerID],
+              let outputCapture = outputCaptures[containerID] else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        let exitStatus = try await container.wait()
+        try await stop(containerID)
+        return outputCapture.output(exitCode: exitStatus.exitCode)
     }
 
     public func destroy(_ containerID: ContainerID) async throws {
@@ -134,14 +156,7 @@ public actor AppleRuntime: Runtime {
         try await prepare(specification)
         do {
             try await start(specification.containerID)
-            guard let container = containers[specification.containerID],
-                  let outputCapture = outputCaptures[specification.containerID] else {
-                throw RuntimeError.containerNotFound(specification.containerID)
-            }
-
-            let exitStatus = try await container.wait()
-            try await stop(specification.containerID)
-            let output = outputCapture.output(exitCode: exitStatus.exitCode)
+            let output = try await wait(specification.containerID)
             try await destroy(specification.containerID)
             return output
         } catch {

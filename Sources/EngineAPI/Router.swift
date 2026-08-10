@@ -9,17 +9,35 @@ public enum HTTPMethod: String, Codable, Sendable {
     case head = "HEAD"
 }
 
+/// A query item preserves Docker's distinction between a missing value and an
+/// explicitly empty value. Route handlers decode these into endpoint-specific
+/// request types rather than using an untyped dictionary.
+public struct HTTPQueryItem: Sendable, Equatable {
+    public let name: String
+    public let value: String?
+
+    public init(name: String, value: String?) {
+        self.name = name
+        self.value = value
+    }
+}
+
 public struct HTTPRequest: Sendable, Equatable {
     public let method: HTTPMethod
     public let path: String
     public let headers: [String: String]
     public let body: Data
+    public let queryItems: [HTTPQueryItem]
+    public let pathParameters: [String: String]
 
     public init(method: HTTPMethod, path: String, headers: [String: String] = [:], body: Data = Data()) {
+        let target = Self.parseTarget(path)
         self.method = method
-        self.path = path
+        self.path = target.path
         self.headers = headers
         self.body = body
+        self.queryItems = target.queryItems
+        self.pathParameters = [:]
     }
 
     public init(rawData: Data) throws {
@@ -53,6 +71,43 @@ public struct HTTPRequest: Sendable, Equatable {
         let bodyOffset = headerSection.utf8.count + 4
         let body = bodyOffset <= rawData.count ? rawData.dropFirst(bodyOffset) : Data()
         self.init(method: method, path: requestParts[1], headers: headers, body: Data(body))
+    }
+
+    private init(
+        method: HTTPMethod,
+        path: String,
+        headers: [String: String],
+        body: Data,
+        queryItems: [HTTPQueryItem],
+        pathParameters: [String: String]
+    ) {
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+        self.queryItems = queryItems
+        self.pathParameters = pathParameters
+    }
+
+    func binding(pathParameters: [String: String]) -> HTTPRequest {
+        HTTPRequest(
+            method: method,
+            path: path,
+            headers: headers,
+            body: body,
+            queryItems: queryItems,
+            pathParameters: pathParameters
+        )
+    }
+
+    private static func parseTarget(_ target: String) -> (path: String, queryItems: [HTTPQueryItem]) {
+        guard let components = URLComponents(string: target), !components.path.isEmpty else {
+            return (target, [])
+        }
+        return (
+            components.path,
+            (components.queryItems ?? []).map { HTTPQueryItem(name: $0.name, value: $0.value) }
+        )
     }
 }
 
@@ -119,35 +174,144 @@ public struct HTTPResponse: Sendable, Equatable {
 public enum HTTPParseError: Error, Equatable, Sendable {
     case invalidEncoding
     case malformed
+    case invalidContentLength
+    case incompleteBody
+    case requestTooLarge
 }
 
 public actor Router {
     public typealias Handler = @Sendable (HTTPRequest) async -> HTTPResponse
+    public typealias HijackHandler = @Sendable (HTTPRequest, HTTPConnection) async throws -> Void
+    /// A connection handler may either return a conventional response or take
+    /// ownership of the connection after writing an upgraded/streaming header.
+    public typealias ConnectionHandler = @Sendable (HTTPRequest, HTTPConnection) async -> HTTPResponse?
 
-    private var handlers: [String: Handler] = [:]
+    private var routes: [Route] = []
 
     public init() {}
 
     public func register(method: HTTPMethod, path: String, handler: @escaping Handler) {
-        handlers[key(method: method, path: path)] = handler
+        routes.removeAll { $0.method == method && $0.pattern.rawValue == path }
+        routes.append(Route(method: method, pattern: RoutePattern(path), action: .response(handler)))
+    }
+
+    /// Registers a route that takes ownership of a single HTTP connection after
+    /// parsing. Docker uses this for attach/exec; the connection is no longer a
+    /// normal request-response exchange once the handler writes its upgrade.
+    public func registerHijack(method: HTTPMethod, path: String, handler: @escaping HijackHandler) {
+        routes.removeAll { $0.method == method && $0.pattern.rawValue == path }
+        routes.append(Route(method: method, pattern: RoutePattern(path), action: .hijack(handler)))
+    }
+
+    /// Registers an endpoint that can acknowledge a request before its body is
+    /// available. Docker's `/wait` contract relies on this: clients wait for
+    /// the response headers before sending `/start`.
+    public func registerStreaming(method: HTTPMethod, path: String, handler: @escaping ConnectionHandler) {
+        routes.removeAll { $0.method == method && $0.pattern.rawValue == path }
+        routes.append(Route(method: method, pattern: RoutePattern(path), action: .streaming(handler)))
     }
 
     public func respond(to request: HTTPRequest) async -> HTTPResponse {
         do {
             let path = try VersionNegotiation.routePath(for: request.path)
-            guard let handler = handlers[key(method: request.method, path: path)] else {
-                return .json(status: 404, value: DockerError("route not found"))
+            for route in routes where route.method == request.method {
+                if let pathParameters = route.pattern.bind(path) {
+                    switch route.action {
+                    case .response(let handler):
+                        return await handler(request.binding(pathParameters: pathParameters))
+                    case .hijack:
+                        return .json(status: 400, value: DockerError("route requires an upgraded connection"))
+                    case .streaming:
+                        return .json(status: 400, value: DockerError("route requires a streaming connection"))
+                    }
+                }
             }
-            return await handler(request)
+            return .json(status: 404, value: DockerError("route not found"))
         } catch let error as DockerVersionError {
             return .json(status: 400, value: DockerError(error.message))
         } catch {
-            return .json(status: 500, value: DockerError(String(describing: error)))
+            return .json(status: 500, value: DockerError("internal server error"))
         }
     }
 
-    private func key(method: HTTPMethod, path: String) -> String {
-        "\(method.rawValue) \(path)"
+    /// Dispatches a request from the socket server. `nil` means a hijack handler
+    /// completed and has already written the full upgraded exchange.
+    func handle(_ request: HTTPRequest, on connection: HTTPConnection) async throws -> HTTPResponse? {
+        do {
+            let path = try VersionNegotiation.routePath(for: request.path)
+            for route in routes where route.method == request.method {
+                if let pathParameters = route.pattern.bind(path) {
+                    let boundRequest = request.binding(pathParameters: pathParameters)
+                    switch route.action {
+                    case .response(let handler):
+                        return await handler(boundRequest)
+                    case .hijack(let handler):
+                        try await handler(boundRequest, connection)
+                        return nil
+                    case .streaming(let handler):
+                        return await handler(boundRequest, connection)
+                    }
+                }
+            }
+            return .json(status: 404, value: DockerError("route not found"))
+        } catch let error as DockerVersionError {
+            return .json(status: 400, value: DockerError(error.message))
+        } catch {
+            return .json(status: 500, value: DockerError("internal server error"))
+        }
+    }
+
+    private struct Route: Sendable {
+        let method: HTTPMethod
+        let pattern: RoutePattern
+        let action: Action
+    }
+
+    private enum Action: Sendable {
+        case response(Handler)
+        case hijack(HijackHandler)
+        case streaming(ConnectionHandler)
+    }
+
+    private struct RoutePattern: Sendable {
+        enum Segment: Sendable, Equatable {
+            case literal(String)
+            case parameter(String)
+        }
+
+        let rawValue: String
+        let segments: [Segment]
+
+        init(_ rawValue: String) {
+            self.rawValue = rawValue
+            self.segments = rawValue.split(separator: "/", omittingEmptySubsequences: true).map { segment in
+                if segment.first == "{", segment.last == "}", segment.count > 2 {
+                    .parameter(String(segment.dropFirst().dropLast()))
+                } else {
+                    .literal(String(segment))
+                }
+            }
+        }
+
+        func bind(_ path: String) -> [String: String]? {
+            let pathSegments = path.split(separator: "/", omittingEmptySubsequences: true)
+            guard pathSegments.count == segments.count else {
+                return nil
+            }
+
+            var parameters: [String: String] = [:]
+            for (pattern, value) in zip(segments, pathSegments) {
+                switch pattern {
+                case .literal(let literal) where literal == value:
+                    continue
+                case .literal:
+                    return nil
+                case .parameter(let name):
+                    parameters[name] = String(value).removingPercentEncoding ?? String(value)
+                }
+            }
+            return parameters
+        }
     }
 }
 

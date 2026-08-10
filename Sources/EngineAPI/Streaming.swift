@@ -16,9 +16,13 @@ public struct DockerLogFrame: Sendable, Equatable {
     }
 
     public func encoded() -> Data {
+        precondition(payload.count <= Int(UInt32.max), "Docker stream frames are limited to UInt32 payload lengths")
         var result = Data([stream.rawValue, 0, 0, 0])
-        var length = UInt32(payload.count).bigEndian
-        withUnsafeBytes(of: &length) { result.append(contentsOf: $0) }
+        let length = UInt32(payload.count)
+        result.append(UInt8((length >> 24) & 0xff))
+        result.append(UInt8((length >> 16) & 0xff))
+        result.append(UInt8((length >> 8) & 0xff))
+        result.append(UInt8(length & 0xff))
         result.append(payload)
         return result
     }

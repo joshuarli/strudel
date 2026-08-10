@@ -1,5 +1,7 @@
 import EngineAPI
+import Engine
 import EngineModel
+import Images
 import Runtime
 import Darwin
 import Foundation
@@ -29,12 +31,24 @@ struct EngineDaemon {
         let socketPath = commandLineSocketPath()
         if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-h") {
             print("strudel — Docker-compatible engine for Apple Silicon macOS")
-            print("Usage: strudel [--socket PATH]")
+            print("Usage: strudel [--socket PATH] [--kernel PATH] [--state-dir PATH]")
             print("       strudel spike --kernel PATH [--state-dir PATH]")
             return
         }
 
         let router = await EngineRoutes.makeRouter()
+        if let kernelPath = optionValue(named: "--kernel", in: Array(CommandLine.arguments.dropFirst())) {
+            let stateRoot = optionValue(named: "--state-dir", in: Array(CommandLine.arguments.dropFirst())).map(URL.init(fileURLWithPath:))
+                ?? FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Application Support/strudel", isDirectory: true)
+            let runtime = try await AppleRuntime(
+                kernelURL: URL(fileURLWithPath: kernelPath),
+                stateRoot: stateRoot
+            )
+            let images = EngineImageStore(nativeStore: await runtime.imageStore())
+            let engine = DockerEngine(images: images, runtime: runtime)
+            await DockerEngineRoutes.register(on: router, engine: engine)
+        }
         let server = HTTPServer(socketPath: socketPath, router: router)
         print("strudel listening on \(socketPath.path)")
         try await server.run()
@@ -63,10 +77,12 @@ struct EngineDaemon {
             kernelURL: URL(fileURLWithPath: kernelPath),
             stateRoot: stateRoot
         )
+        let alpine = ImageReference("docker.io/library/alpine:latest")
+        _ = try await runtime.pull(alpine)
         let result = try await runtime.run(
             RuntimeSpecification(
                 containerID: ContainerID("m0-\(UUID().uuidString.lowercased())"),
-                image: ImageReference("docker.io/library/alpine:latest"),
+                image: alpine,
                 command: ["/bin/sh", "-c", "echo hello"]
             )
         )

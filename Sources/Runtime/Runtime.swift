@@ -15,6 +15,7 @@ public struct RuntimeSpecification: Sendable, Equatable {
 public protocol Runtime: Sendable {
     func prepare(_ specification: RuntimeSpecification) async throws
     func start(_ containerID: ContainerID) async throws
+    func wait(_ containerID: ContainerID) async throws -> ProcessOutput
     func stop(_ containerID: ContainerID) async throws
     func destroy(_ containerID: ContainerID) async throws
 }

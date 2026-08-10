@@ -10,9 +10,9 @@ func stateStoreSavesAndLoadsRecords() async throws {
     defer { try? FileManager.default.removeItem(at: rootURL) }
 
     let store = StateStore(rootURL: rootURL)
-    let record = ContainerRecord(
+    let record = try ContainerRecord(
         id: ContainerID("container-1"),
-        name: "hello",
+        name: ContainerName("hello"),
         image: ImageReference("alpine"),
         command: ["echo", "hello"]
     )
