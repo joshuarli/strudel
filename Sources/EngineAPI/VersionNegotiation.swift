@@ -5,10 +5,21 @@ public struct DockerAPIVersion: Comparable, Hashable, Codable, Sendable, CustomS
     public let minor: Int
 
     public init(_ value: String) throws {
-        let components = value.split(separator: ".", omittingEmptySubsequences: true)
-        guard components.count == 2,
-              let major = Int(components[0]),
-              let minor = Int(components[1]),
+        guard let separator = value.firstIndex(of: "."),
+              separator != value.startIndex,
+              separator < value.index(before: value.endIndex) else {
+            throw DockerVersionError.invalid(value)
+        }
+        let minorStart = value.index(after: separator)
+        var cursor = minorStart
+        while cursor < value.endIndex {
+            if value[cursor] == "." {
+                throw DockerVersionError.invalid(value)
+            }
+            cursor = value.index(after: cursor)
+        }
+        guard let major = Int(value[..<separator]),
+              let minor = Int(value[minorStart...]),
               major >= 0,
               minor >= 0 else {
             throw DockerVersionError.invalid(value)
@@ -52,17 +63,16 @@ public enum VersionNegotiation {
             return path
         }
 
-        let components = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard let versionComponent = components.first else {
+        let versionStart = path.index(path.startIndex, offsetBy: 2)
+        guard let versionEnd = path[versionStart...].firstIndex(of: "/") else {
             return "/"
         }
-        let versionText = versionComponent.dropFirst(1)
+        let versionText = path[versionStart..<versionEnd]
         let version = try DockerAPIVersion(String(versionText))
         guard version >= .minimum, version <= .current else {
             throw DockerVersionError.unsupported(version)
         }
 
-        let route = components.dropFirst().joined(separator: "/")
-        return route.isEmpty ? "/" : "/" + route
+        return String(path[versionEnd...])
     }
 }

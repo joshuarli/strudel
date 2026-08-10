@@ -89,6 +89,41 @@ func requestSeparatesHijackedBytesFromTheDeclaredHTTPBody() throws {
 }
 
 @Test
+func requestParserKeepsBinaryBodiesOpaque() throws {
+    let body = Data([0, 0xff, 0x0a, 0x7f])
+    var raw = Data(
+        (
+            "POST /images/load HTTP/1.1\r\n" +
+            "Content-Length: \(body.count)\r\n\r\n"
+        ).utf8
+    )
+    raw.append(body)
+
+    let request = try HTTPRequest(rawData: raw)
+
+    #expect(request.body == body)
+    #expect(request.trailingData.isEmpty)
+}
+
+@Test
+func requestParserDecodesCommonQueryItemForms() throws {
+    let request = try HTTPRequest(
+        rawData: Data(
+            "GET /containers/json?name=hello%20world&flag&empty= HTTP/1.1\r\n\r\n".utf8
+        )
+    )
+
+    #expect(request.path == "/containers/json")
+    #expect(
+        request.queryItems == [
+            HTTPQueryItem(name: "name", value: "hello world"),
+            HTTPQueryItem(name: "flag", value: nil),
+            HTTPQueryItem(name: "empty", value: "")
+        ]
+    )
+}
+
+@Test
 func routerBindsNamedPathParameters() async {
     let router = Router()
     await router.register(method: .post, path: "/containers/{id}/start") { request in

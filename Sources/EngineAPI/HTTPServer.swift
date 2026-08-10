@@ -4,6 +4,8 @@ import Foundation
 public actor HTTPServer {
     private static let inMemoryBodyLimit = 1_048_576
     private static let maximumChunkLineLength = 8_192
+    private static let carriageReturnLineFeed = Data([13, 10])
+    private static let initialRequestCapacity = 4_096
 
     private struct ParsedRequest: Sendable {
         let request: HTTPRequest
@@ -25,7 +27,7 @@ public actor HTTPServer {
 
         mutating func readLine() throws -> Data {
             while true {
-                if let range = buffered[offset...].range(of: Data("\r\n".utf8)) {
+                if let range = buffered[offset...].range(of: HTTPServer.carriageReturnLineFeed) {
                     let line = Data(buffered[offset..<range.lowerBound])
                     offset = range.upperBound
                     return line
@@ -123,21 +125,22 @@ public actor HTTPServer {
 
     private static func readRequest(from descriptor: Int32) throws -> ParsedRequest {
         var data = Data()
+        data.reserveCapacity(initialRequestCapacity)
         var buffer = [UInt8](repeating: 0, count: 4096)
-        let headerTerminator = Data("\r\n\r\n".utf8)
-        while data.range(of: headerTerminator) == nil {
+        var headerTerminator: Int?
+        while headerTerminator == nil {
             try readMore(into: &data, buffer: &buffer, from: descriptor)
             if data.count > inMemoryBodyLimit {
                 throw HTTPParseError.requestTooLarge
             }
+            headerTerminator = Self.headerEnd(in: data)
         }
 
-        let headerEnd = data.range(of: headerTerminator)!.upperBound
-        let headerData = data[..<headerEnd]
-        let headerRequest = try HTTPRequest(rawData: Data(headerData))
+        let headerEnd = headerTerminator! + 4
+        let headerRequest = try HTTPRequest(headerOnlyData: data)
         if Self.isChunked(headerRequest.headers) {
             return try readChunkedRequest(
-                headerData: Data(headerData),
+                headerRequest: headerRequest,
                 initialData: data[headerEnd...],
                 descriptor: descriptor
             )
@@ -147,7 +150,7 @@ public actor HTTPServer {
 
         if contentLength > inMemoryBodyLimit {
             return try spoolBody(
-                headerData: Data(headerData),
+                headerRequest: headerRequest,
                 initialData: data,
                 headerEnd: headerEnd,
                 contentLength: contentLength,
@@ -161,11 +164,17 @@ public actor HTTPServer {
                 throw HTTPParseError.requestTooLarge
             }
         }
-        return ParsedRequest(request: try HTTPRequest(rawData: data), bodyFile: nil)
+        let bodyEnd = min(data.count, requiredLength)
+        let body = Data(data[headerEnd..<bodyEnd])
+        let trailingData = bodyEnd < data.count ? Data(data[bodyEnd...]) : Data()
+        return ParsedRequest(
+            request: headerRequest.replacing(body: body, bodyFile: nil, trailingData: trailingData),
+            bodyFile: nil
+        )
     }
 
     private static func readChunkedRequest(
-        headerData: Data,
+        headerRequest: HTTPRequest,
         initialData: Data,
         descriptor: Int32
     ) throws -> ParsedRequest {
@@ -215,7 +224,7 @@ public actor HTTPServer {
                 } else {
                     decodedBody.append(try reader.readExact(chunkSize))
                 }
-                guard try reader.readExact(2) == Data("\r\n".utf8) else {
+                guard try reader.readExact(2) == Self.carriageReturnLineFeed else {
                     throw HTTPParseError.invalidChunkedBody
                 }
                 bodyLength += chunkSize
@@ -224,8 +233,8 @@ public actor HTTPServer {
             try fileHandle?.close()
             if let fileURL {
                 return ParsedRequest(
-                    request: try HTTPRequest(
-                        headerData: headerData,
+                    request: headerRequest.replacing(
+                        body: Data(),
                         bodyFile: fileURL,
                         trailingData: reader.remainingData
                     ),
@@ -233,9 +242,9 @@ public actor HTTPServer {
                 )
             }
             return ParsedRequest(
-                request: try HTTPRequest(
-                    headerData: headerData,
+                request: headerRequest.replacing(
                     body: decodedBody,
+                    bodyFile: nil,
                     trailingData: reader.remainingData
                 ),
                 bodyFile: nil
@@ -250,7 +259,7 @@ public actor HTTPServer {
     }
 
     private static func spoolBody(
-        headerData: Data,
+        headerRequest: HTTPRequest,
         initialData: Data,
         headerEnd: Int,
         contentLength: Int,
@@ -291,8 +300,8 @@ public actor HTTPServer {
             }
 
             return ParsedRequest(
-                request: try HTTPRequest(
-                    headerData: headerData,
+                request: headerRequest.replacing(
+                    body: Data(),
                     bodyFile: fileURL,
                     trailingData: trailingData
                 ),
@@ -311,6 +320,19 @@ public actor HTTPServer {
     ) throws {
             let count = try readChunk(into: &buffer, from: descriptor)
             data.append(contentsOf: buffer.prefix(Int(count)))
+    }
+
+    private static func headerEnd(in data: Data) -> Int? {
+        guard data.count >= 4 else { return nil }
+        var index = 0
+        while index <= data.count - 4 {
+            if data[index] == 13, data[index + 1] == 10,
+               data[index + 2] == 13, data[index + 3] == 10 {
+                return index
+            }
+            index += 1
+        }
+        return nil
     }
 
     private static func readChunk(
@@ -340,11 +362,16 @@ public actor HTTPServer {
     }
 
     private static func isChunked(_ headers: [String: String]) -> Bool {
-        headers["transfer-encoding"]?
-            .split(separator: ",")
-            .last?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .caseInsensitiveCompare("chunked") == .orderedSame
+        guard let value = headers["transfer-encoding"] else { return false }
+        var token: Substring
+        if let separator = value.lastIndex(of: ",") {
+            token = value[value.index(after: separator)...]
+        } else {
+            token = value[value.startIndex...]
+        }
+        while token.first == " " || token.first == "\t" { token = token.dropFirst() }
+        while token.last == " " || token.last == "\t" { token = token.dropLast() }
+        return token.caseInsensitiveCompare("chunked") == .orderedSame
     }
 
 }

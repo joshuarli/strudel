@@ -56,48 +56,38 @@ public struct HTTPRequest: Sendable, Equatable {
     }
 
     public init(rawData: Data) throws {
-        guard let text = String(data: rawData, encoding: .utf8) else {
-            throw HTTPParseError.invalidEncoding
-        }
-
-        let sections = text.components(separatedBy: "\r\n\r\n")
-        guard let headerSection = sections.first else {
-            throw HTTPParseError.malformed
-        }
-        let lines = headerSection.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else {
-            throw HTTPParseError.malformed
-        }
-        let requestParts = requestLine.split(separator: " ", maxSplits: 2).map(String.init)
-        guard requestParts.count == 3,
-              let method = HTTPMethod(rawValue: requestParts[0]) else {
-            throw HTTPParseError.malformed
-        }
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            let parts = line.split(separator: ":", maxSplits: 1).map(String.init)
-            guard parts.count == 2 else {
-                throw HTTPParseError.malformed
-            }
-            headers[parts[0].lowercased()] = parts[1].trimmingCharacters(in: .whitespaces)
-        }
-
-        let bodyOffset = headerSection.utf8.count + 4
-        let declaredLength = Int(headers["content-length"] ?? "0") ?? 0
+        let header = try Self.parseHeader(in: rawData)
+        let bodyOffset = header.headerEnd
+        let declaredLength = Int(header.headers["content-length"] ?? "0") ?? 0
         let bodyEnd = min(rawData.count, bodyOffset + declaredLength)
-        let body = bodyOffset <= rawData.count ? rawData[bodyOffset..<bodyEnd] : Data()
-        let trailingData = bodyEnd < rawData.count ? rawData[bodyEnd...] : Data()
-        let target = Self.parseTarget(requestParts[1])
+        let body = bodyOffset <= rawData.count ? Data(rawData[bodyOffset..<bodyEnd]) : Data()
+        let trailingData = bodyEnd < rawData.count ? Data(rawData[bodyEnd...]) : Data()
         self.init(
-            method: method,
-            path: target.path,
-            headers: headers,
-            body: Data(body),
+            method: header.method,
+            path: header.target.path,
+            headers: header.headers,
+            body: body,
             bodyFile: nil,
-            queryItems: target.queryItems,
+            queryItems: header.target.queryItems,
             pathParameters: [:],
-            trailingData: Data(trailingData)
+            trailingData: trailingData
+        )
+    }
+
+    /// Parses only the request line and headers from an accumulated socket
+    /// buffer. The buffer may already contain body bytes; parsing stops at the
+    /// header terminator so the server does not need to copy the header slice.
+    init(headerOnlyData: Data) throws {
+        let header = try Self.parseHeader(in: headerOnlyData)
+        self.init(
+            method: header.method,
+            path: header.target.path,
+            headers: header.headers,
+            body: Data(),
+            bodyFile: nil,
+            queryItems: header.target.queryItems,
+            pathParameters: [:],
+            trailingData: Data()
         )
     }
 
@@ -134,6 +124,23 @@ public struct HTTPRequest: Sendable, Equatable {
         )
     }
 
+    /// Reuses the already-parsed request line and headers when the socket
+    /// reader finishes collecting the declared body. This avoids reparsing a
+    /// Docker request twice (once to discover its headers and again to attach
+    /// the body) on the normal in-memory path.
+    func replacing(body: Data, bodyFile: URL?, trailingData: Data) -> HTTPRequest {
+        HTTPRequest(
+            method: method,
+            path: path,
+            headers: headers,
+            body: body,
+            bodyFile: bodyFile,
+            queryItems: queryItems,
+            pathParameters: pathParameters,
+            trailingData: trailingData
+        )
+    }
+
     /// Internal construction used after `HTTPServer` has parsed a request
     /// header and spooled its declared body to disk.
     init(headerData: Data, bodyFile: URL, trailingData: Data = Data()) throws {
@@ -147,27 +154,182 @@ public struct HTTPRequest: Sendable, Equatable {
     }
 
     private init(headerData: Data, body: Data, bodyFile: URL?, trailingData: Data) throws {
-        let header = try HTTPRequest(rawData: headerData)
+        let header = try Self.parseHeader(in: headerData)
         self.init(
             method: header.method,
-            path: header.path,
+            path: header.target.path,
             headers: header.headers,
             body: body,
             bodyFile: bodyFile,
-            queryItems: header.queryItems,
+            queryItems: header.target.queryItems,
             pathParameters: [:],
             trailingData: trailingData
         )
     }
 
     private static func parseTarget(_ target: String) -> (path: String, queryItems: [HTTPQueryItem]) {
-        guard let components = URLComponents(string: target), !components.path.isEmpty else {
+        // Docker uses origin-form request targets. Avoid URLComponents for the
+        // overwhelmingly common path-only case; it reparses the complete URL
+        // and allocates intermediate strings for every Engine call.
+        guard let questionMark = target.firstIndex(of: "?") else {
             return (target, [])
         }
-        return (
-            components.path,
-            (components.queryItems ?? []).map { HTTPQueryItem(name: $0.name, value: $0.value) }
+        let path = String(target[..<questionMark])
+        let query = target[target.index(after: questionMark)...]
+        guard !query.isEmpty else { return (path, []) }
+
+        var queryItems: [HTTPQueryItem] = []
+        queryItems.reserveCapacity(query.reduce(into: 1) { count, character in
+            if character == "&" { count += 1 }
+        })
+        for item in query.split(separator: "&", omittingEmptySubsequences: false) {
+            guard !item.isEmpty else { continue }
+            if let equals = item.firstIndex(of: "=") {
+                let rawName = String(item[..<equals])
+                let rawValue = String(item[item.index(after: equals)...])
+                queryItems.append(
+                    HTTPQueryItem(
+                        name: rawName.removingPercentEncoding ?? rawName,
+                        value: rawValue.removingPercentEncoding ?? rawValue
+                    )
+                )
+            } else {
+                let rawName = String(item)
+                queryItems.append(
+                    HTTPQueryItem(name: rawName.removingPercentEncoding ?? rawName, value: nil)
+                )
+            }
+        }
+        return (path, queryItems)
+    }
+
+    private struct ParsedHeader {
+        let method: HTTPMethod
+        let target: (path: String, queryItems: [HTTPQueryItem])
+        let headers: [String: String]
+        let headerEnd: Int
+    }
+
+    private static func parseHeader(in data: Data) throws -> ParsedHeader {
+        guard let terminator = headerTerminator(in: data),
+              let requestLineEnd = lineEnd(in: data, from: 0, before: terminator + 2) else {
+            throw HTTPParseError.malformed
+        }
+
+        var cursor = 0
+        guard let methodRange = nextToken(in: data, cursor: &cursor, before: requestLineEnd),
+              let targetRange = nextToken(in: data, cursor: &cursor, before: requestLineEnd),
+              let versionRange = nextToken(in: data, cursor: &cursor, before: requestLineEnd),
+              cursor == requestLineEnd,
+              let method = method(in: data, range: methodRange),
+              isASCII(in: data, range: versionRange),
+              let rawTarget = String(bytes: data[targetRange], encoding: .utf8) else {
+            throw HTTPParseError.malformed
+        }
+
+        var headers: [String: String] = [:]
+        // Docker requests normally carry only a handful of headers. Reserving
+        // eight entries forces a dictionary allocation even for the common
+        // one- or two-header probe requests.
+        headers.reserveCapacity(4)
+        cursor = requestLineEnd + 2
+        while cursor < terminator {
+            guard let end = lineEnd(in: data, from: cursor, before: terminator + 2) else {
+                throw HTTPParseError.malformed
+            }
+            guard let colon = data[cursor..<end].firstIndex(of: 58) else {
+                throw HTTPParseError.malformed
+            }
+            let valueStart = trimmedStart(in: data, from: colon + 1, before: end)
+            guard let name = String(bytes: data[cursor..<colon], encoding: .utf8)?.lowercased(),
+                  let value = String(bytes: data[valueStart..<end], encoding: .utf8) else {
+                throw HTTPParseError.invalidEncoding
+            }
+            headers[name] = value
+            cursor = end + 2
+        }
+
+        return ParsedHeader(
+            method: method,
+            target: parseTarget(rawTarget),
+            headers: headers,
+            headerEnd: terminator + 4
         )
+    }
+
+    private static func headerTerminator(in data: Data) -> Int? {
+        guard data.count >= 4 else { return nil }
+        var index = 0
+        while index <= data.count - 4 {
+            if data[index] == 13, data[index + 1] == 10,
+               data[index + 2] == 13, data[index + 3] == 10 {
+                return index
+            }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func lineEnd(in data: Data, from start: Int, before end: Int) -> Int? {
+        guard start <= end else { return nil }
+        var index = start
+        while index + 1 < end {
+            if data[index] == 13, data[index + 1] == 10 { return index }
+            index += 1
+        }
+        return nil
+    }
+
+    private static func nextToken(in data: Data, cursor: inout Int, before end: Int) -> Range<Int>? {
+        while cursor < end, data[cursor] == 32 { cursor += 1 }
+        let start = cursor
+        while cursor < end, data[cursor] != 32 { cursor += 1 }
+        return start < cursor ? start..<cursor : nil
+    }
+
+    private static func trimmedStart(in data: Data, from start: Int, before end: Int) -> Int {
+        var index = start
+        while index < end, data[index] == 32 || data[index] == 9 { index += 1 }
+        return index
+    }
+
+    private static func method(in data: Data, range: Range<Int>) -> HTTPMethod? {
+        switch range.count {
+        case 3 where data[range.lowerBound] == 71
+                    && data[range.lowerBound + 1] == 69
+                    && data[range.lowerBound + 2] == 84:
+            return .get
+        case 4 where data[range.lowerBound] == 80
+                    && data[range.lowerBound + 1] == 79
+                    && data[range.lowerBound + 2] == 83
+                    && data[range.lowerBound + 3] == 84:
+            return .post
+        case 3 where data[range.lowerBound] == 80
+                    && data[range.lowerBound + 1] == 85
+                    && data[range.lowerBound + 2] == 84:
+            return .put
+        case 6 where data[range.lowerBound] == 68
+                    && data[range.lowerBound + 1] == 69
+                    && data[range.lowerBound + 2] == 76
+                    && data[range.lowerBound + 3] == 69
+                    && data[range.lowerBound + 4] == 84
+                    && data[range.lowerBound + 5] == 69:
+            return .delete
+        case 4 where data[range.lowerBound] == 72
+                    && data[range.lowerBound + 1] == 69
+                    && data[range.lowerBound + 2] == 65
+                    && data[range.lowerBound + 3] == 68:
+            return .head
+        default:
+            return nil
+        }
+    }
+
+    private static func isASCII(in data: Data, range: Range<Int>) -> Bool {
+        for index in range where data[index] >= 128 {
+            return false
+        }
+        return !range.isEmpty
     }
 }
 
@@ -175,11 +337,38 @@ public struct HTTPResponse: Sendable, Equatable {
     public let statusCode: Int
     public let headers: [String: String]
     public let body: Data
+    private let serializedBytes: Data?
 
     public init(statusCode: Int, headers: [String: String] = [:], body: Data = Data()) {
         self.statusCode = statusCode
         self.headers = headers
         self.body = body
+        self.serializedBytes = nil
+    }
+
+    private init(
+        statusCode: Int,
+        headers: [String: String],
+        body: Data,
+        serializedBytes: Data
+    ) {
+        self.statusCode = statusCode
+        self.headers = headers
+        self.body = body
+        self.serializedBytes = serializedBytes
+    }
+
+    /// Static Engine responses are returned for many Docker probes. Cache
+    /// their complete wire representation once; dynamic responses continue to
+    /// pay only for the serialization they actually need.
+    func cachingSerialization() -> HTTPResponse {
+        let response = HTTPResponse(statusCode: statusCode, headers: headers, body: body)
+        return HTTPResponse(
+            statusCode: statusCode,
+            headers: headers,
+            body: body,
+            serializedBytes: response.serialize()
+        )
     }
 
     public static func text(
@@ -206,17 +395,49 @@ public struct HTTPResponse: Sendable, Equatable {
     }
 
     public func serialized() -> Data {
+        serializedBytes ?? serialize()
+    }
+
+    private func serialize() -> Data {
         let reason = Self.reasonPhrase(for: statusCode)
-        var result = Data("HTTP/1.1 \(statusCode) \(reason)\r\n".utf8)
-        var allHeaders = headers
-        allHeaders["Content-Length"] = String(body.count)
-        allHeaders["Connection"] = "close"
-        for (name, value) in allHeaders.sorted(by: { $0.key < $1.key }) {
-            result.append(contentsOf: Data("\(name): \(value)\r\n".utf8))
+        var result = Data()
+        result.reserveCapacity(
+            64 + body.count + headers.reduce(0) {
+                $0 + $1.key.utf8.count + $1.value.utf8.count + 4
+            }
+        )
+        result.append(contentsOf: "HTTP/1.1 \(statusCode) \(reason)\r\n".utf8)
+
+        // Docker's normal JSON and empty lifecycle responses are the common
+        // case. Avoid copying the header dictionary and allocating a Data
+        // value for every header line on those paths.
+        if headers.count == 1, headers["Content-Type"] == "application/json" {
+            result.append(contentsOf: "Content-Type: application/json\r\n".utf8)
+            result.append(contentsOf: "Content-Length: ".utf8)
+            result.append(contentsOf: String(body.count).utf8)
+            result.append(contentsOf: "\r\nConnection: close\r\n".utf8)
+        } else if headers.isEmpty {
+            result.append(contentsOf: "Content-Length: ".utf8)
+            result.append(contentsOf: String(body.count).utf8)
+            result.append(contentsOf: "\r\nConnection: close\r\n".utf8)
+        } else {
+            var allHeaders = headers
+            allHeaders["Content-Length"] = String(body.count)
+            allHeaders["Connection"] = "close"
+            for (name, value) in allHeaders.sorted(by: { $0.key < $1.key }) {
+                result.append(contentsOf: name.utf8)
+                result.append(contentsOf: ": ".utf8)
+                result.append(contentsOf: value.utf8)
+                result.append(contentsOf: "\r\n".utf8)
+            }
         }
-        result.append(contentsOf: Data("\r\n".utf8))
+        result.append(contentsOf: "\r\n".utf8)
         result.append(body)
         return result
+    }
+
+    public static func == (lhs: HTTPResponse, rhs: HTTPResponse) -> Bool {
+        lhs.statusCode == rhs.statusCode && lhs.headers == rhs.headers && lhs.body == rhs.body
     }
 
     private static func reasonPhrase(for statusCode: Int) -> String {
@@ -280,11 +501,15 @@ public actor Router {
     public func respond(to request: HTTPRequest) async -> HTTPResponse {
         do {
             let path = try VersionNegotiation.routePath(for: request.path)
+            let pathSegments = path.split(separator: "/", omittingEmptySubsequences: true)
             for route in routes where route.method == request.method {
-                if let pathParameters = route.pattern.bind(path) {
+                if let pathParameters = route.pattern.bind(pathSegments) {
                     switch route.action {
                     case .response(let handler):
-                        return await handler(request.binding(pathParameters: pathParameters))
+                        let boundRequest = pathParameters.isEmpty
+                            ? request
+                            : request.binding(pathParameters: pathParameters)
+                        return await handler(boundRequest)
                     case .hijack:
                         return .json(status: 400, value: DockerError("route requires an upgraded connection"))
                     case .streaming:
@@ -305,9 +530,12 @@ public actor Router {
     func handle(_ request: HTTPRequest, on connection: HTTPConnection) async throws -> HTTPResponse? {
         do {
             let path = try VersionNegotiation.routePath(for: request.path)
+            let pathSegments = path.split(separator: "/", omittingEmptySubsequences: true)
             for route in routes where route.method == request.method {
-                if let pathParameters = route.pattern.bind(path) {
-                    let boundRequest = request.binding(pathParameters: pathParameters)
+                if let pathParameters = route.pattern.bind(pathSegments) {
+                    let boundRequest = pathParameters.isEmpty
+                        ? request
+                        : request.binding(pathParameters: pathParameters)
                     switch route.action {
                     case .response(let handler):
                         return await handler(boundRequest)
@@ -348,10 +576,11 @@ public actor Router {
 
         let rawValue: String
         let segments: [Segment]
+        let hasParameters: Bool
 
         init(_ rawValue: String) {
             self.rawValue = rawValue
-            self.segments = rawValue.split(separator: "/", omittingEmptySubsequences: true).map { segment in
+            let parsedSegments = rawValue.split(separator: "/", omittingEmptySubsequences: true).map { segment in
                 if segment.first == "{", segment.last == "}", segment.count > 2 {
                     let name = String(segment.dropFirst().dropLast())
                     if name.hasSuffix("...") {
@@ -363,10 +592,24 @@ public actor Router {
                     return Segment.literal(String(segment))
                 }
             }
+            self.segments = parsedSegments
+            self.hasParameters = parsedSegments.contains {
+                if case .literal = $0 { return false }
+                return true
+            }
         }
 
-        func bind(_ path: String) -> [String: String]? {
-            let pathSegments = path.split(separator: "/", omittingEmptySubsequences: true)
+        func bind(_ pathSegments: [Substring]) -> [String: String]? {
+            if !hasParameters {
+                guard pathSegments.count == segments.count else { return nil }
+                for (segment, value) in zip(segments, pathSegments) {
+                    guard case .literal(let literal) = segment, literal == value else {
+                        return nil
+                    }
+                }
+                return [:]
+            }
+
             func match(_ patternIndex: Int, _ valueIndex: Int, _ parameters: [String: String]) -> [String: String]? {
                 if patternIndex == segments.count {
                     return valueIndex == pathSegments.count ? parameters : nil
@@ -404,32 +647,38 @@ public actor Router {
 public enum EngineRoutes {
     public static func makeRouter() async -> Router {
         let router = Router()
+        let pingResponse = HTTPResponse.text("OK", headers: EngineAPIHeaders.compatibility)
+            .cachingSerialization()
+        let headPingResponse = HTTPResponse(statusCode: 200, headers: EngineAPIHeaders.compatibility)
+            .cachingSerialization()
+        let versionResponse = HTTPResponse.json(
+            value: DockerVersionResponse(
+                apiVersion: DockerAPIVersion.current.description,
+                minimumAPIVersion: DockerAPIVersion.minimum.description,
+                version: "0.1.0",
+                os: "linux",
+                architecture: "arm64"
+            )
+        ).cachingSerialization()
+        let infoResponse = HTTPResponse.json(
+            value: DockerInfoResponse(
+                architecture: "arm64",
+                osType: "linux",
+                operatingSystem: "macOS",
+                serverVersion: "0.1.0"
+            )
+        ).cachingSerialization()
         await router.register(method: .get, path: "/_ping") { _ in
-            .text("OK", headers: EngineAPIHeaders.compatibility)
+            pingResponse
         }
         await router.register(method: .head, path: "/_ping") { _ in
-            HTTPResponse(statusCode: 200, headers: EngineAPIHeaders.compatibility)
+            headPingResponse
         }
         await router.register(method: .get, path: "/version") { _ in
-            .json(
-                value: DockerVersionResponse(
-                    apiVersion: DockerAPIVersion.current.description,
-                    minimumAPIVersion: DockerAPIVersion.minimum.description,
-                    version: "0.1.0",
-                    os: "linux",
-                    architecture: "arm64"
-                )
-            )
+            versionResponse
         }
         await router.register(method: .get, path: "/info") { _ in
-            .json(
-                value: DockerInfoResponse(
-                    architecture: "arm64",
-                    osType: "linux",
-                    operatingSystem: "macOS",
-                    serverVersion: "0.1.0"
-                )
-            )
+            infoResponse
         }
         return router
     }

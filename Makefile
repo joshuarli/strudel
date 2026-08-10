@@ -172,7 +172,7 @@ profile: sign
 	mkdir -p "$(PROFILE_DIR)"; \
 	trace="$(PROFILE_DIR)/$(PRODUCT)-$$(date +%Y%m%d-%H%M%S).trace"; \
 	printf '%s\n' "Recording $(PROFILE_TEMPLATE) for $(PROFILE_SECONDS)s in $$trace"; \
-	xcrun xctrace --no-prompt record \
+	xcrun xctrace record --no-prompt \
 		--template "$(PROFILE_TEMPLATE)" \
 		--attach "$$profile_pid" \
 		--time-limit "$(PROFILE_SECONDS)s" \
