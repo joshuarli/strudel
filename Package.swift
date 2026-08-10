@@ -71,7 +71,7 @@ let package = Package(
         ),
         .target(
             name: "Engine",
-            dependencies: ["EngineAPI", "EngineModel", "Images", "Runtime"],
+            dependencies: ["EngineAPI", "EngineModel", "Images", "Networking", "Runtime"],
             path: "Sources/Engine",
             swiftSettings: swift6Settings + releaseSettings
         ),
@@ -125,6 +125,25 @@ let package = Package(
             name: "RuntimeTests",
             dependencies: ["Runtime", "EngineModel"],
             path: "Tests/RuntimeTests",
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "NetworkingTests",
+            dependencies: ["Networking", "EngineModel"],
+            path: "Tests/NetworkingTests",
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "EngineTests",
+            dependencies: [
+                "Engine",
+                "EngineAPI",
+                "EngineModel",
+                "Images",
+                "Runtime",
+                .product(name: "Containerization", package: "containerization"),
+            ],
+            path: "Tests/EngineTests",
             swiftSettings: swift6Settings
         ),
     ]

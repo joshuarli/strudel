@@ -181,8 +181,12 @@ public struct HTTPResponse: Sendable, Equatable {
     private static func reasonPhrase(for statusCode: Int) -> String {
         switch statusCode {
         case 200: "OK"
+        case 201: "Created"
+        case 204: "No Content"
         case 400: "Bad Request"
+        case 403: "Forbidden"
         case 404: "Not Found"
+        case 409: "Conflict"
         case 500: "Internal Server Error"
         case 505: "HTTP Version Not Supported"
         default: ""

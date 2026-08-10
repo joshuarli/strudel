@@ -1,4 +1,5 @@
 import Foundation
+import EngineModel
 
 /// Docker's `POST /containers/create` request. This deliberately decodes only
 /// M2 fields; unsupported host configuration is rejected by the Engine layer
@@ -9,6 +10,8 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let entrypoint: [String]?
     public let tty: Bool
     public let openStdin: Bool
+    public let publishedPorts: [PublishedPort]
+    public let networkMode: String?
 
     enum CodingKeys: String, CodingKey {
         case image = "Image"
@@ -16,6 +19,7 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         case entrypoint = "Entrypoint"
         case tty = "Tty"
         case openStdin = "OpenStdin"
+        case hostConfiguration = "HostConfig"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -25,7 +29,107 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         entrypoint = try values.decodeIfPresent([String].self, forKey: .entrypoint)
         tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
         openStdin = try values.decodeIfPresent(Bool.self, forKey: .openStdin) ?? false
+        let hostConfiguration = try values.decodeIfPresent(DockerHostConfiguration.self, forKey: .hostConfiguration)
+        publishedPorts = hostConfiguration?.publishedPorts ?? []
+        networkMode = hostConfiguration?.networkMode
     }
+}
+
+/// The subset of Docker's host configuration that affects the network
+/// contract. Parsing the dynamic wire map here prevents `PortBindings` from
+/// becoming an unvalidated string dictionary in Engine code.
+public struct DockerHostConfiguration: Decodable, Sendable {
+    public let networkMode: String?
+    public let publishedPorts: [PublishedPort]
+
+    enum CodingKeys: String, CodingKey {
+        case networkMode = "NetworkMode"
+        case portBindings = "PortBindings"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        networkMode = try values.decodeIfPresent(String.self, forKey: .networkMode)
+        let hasPortBindings: Bool
+        if values.contains(.portBindings) {
+            hasPortBindings = try !values.decodeNil(forKey: .portBindings)
+        } else {
+            hasPortBindings = false
+        }
+        guard hasPortBindings else {
+            publishedPorts = []
+            return
+        }
+
+        let bindings = try values.nestedContainer(keyedBy: DynamicKey.self, forKey: .portBindings)
+        var parsed: [PublishedPort] = []
+        for key in bindings.allKeys {
+            guard try !bindings.decodeNil(forKey: key) else { continue }
+            let specification = try DockerPortSpecification(key.stringValue)
+            let hostBindings = try bindings.decode([DockerHostPortBinding].self, forKey: key)
+            for hostBinding in hostBindings {
+                guard hostBinding.hostIP.isEmpty || hostBinding.hostIP == "127.0.0.1" else {
+                    throw DockerContainerAPIError.unsupportedPublishedHostAddress(hostBinding.hostIP)
+                }
+                parsed.append(
+                    PublishedPort(
+                        hostPort: hostBinding.hostPort,
+                        containerPort: specification.containerPort,
+                        transport: specification.transport
+                    )
+                )
+            }
+        }
+        publishedPorts = parsed.sorted {
+            ($0.transport.rawValue, $0.containerPort, $0.hostPort) < ($1.transport.rawValue, $1.containerPort, $1.hostPort)
+        }
+    }
+}
+
+private struct DockerHostPortBinding: Decodable, Sendable {
+    let hostIP: String
+    let hostPort: UInt16
+
+    enum CodingKeys: String, CodingKey {
+        case hostIP = "HostIp"
+        case hostPort = "HostPort"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        hostIP = try values.decodeIfPresent(String.self, forKey: .hostIP) ?? ""
+        let rawPort = try values.decodeIfPresent(String.self, forKey: .hostPort) ?? "0"
+        guard let port = UInt16(rawPort) else { throw DockerContainerAPIError.invalidPortBinding }
+        hostPort = port
+    }
+}
+
+private struct DockerPortSpecification: Sendable {
+    let containerPort: UInt16
+    let transport: TransportProtocol
+
+    init(_ rawValue: String) throws {
+        let components = rawValue.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count == 2,
+              let port = UInt16(components[0]),
+              let transport = TransportProtocol(rawValue: String(components[1])) else {
+            throw DockerContainerAPIError.invalidPortBinding
+        }
+        containerPort = port
+        self.transport = transport
+    }
+}
+
+private struct DynamicKey: CodingKey {
+    let stringValue: String
+    init?(stringValue: String) { self.stringValue = stringValue }
+    let intValue: Int? = nil
+    init?(intValue: Int) { return nil }
+}
+
+public enum DockerContainerAPIError: Error, Equatable, Sendable {
+    case invalidPortBinding
+    case unsupportedPublishedHostAddress(String)
 }
 
 public struct DockerContainerCreateResponse: Encodable, Sendable {

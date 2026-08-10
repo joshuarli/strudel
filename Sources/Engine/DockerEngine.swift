@@ -2,6 +2,7 @@ import EngineAPI
 import EngineModel
 import Foundation
 import Images
+import Networking
 import Runtime
 
 /// The M2 Docker semantic layer. It translates typed Engine API DTOs to the
@@ -10,10 +11,52 @@ import Runtime
 public actor DockerEngine {
     private let images: EngineImageStore
     private let containers: EngineContainerManager
+    private let networks: NetworkManager
 
-    public init(images: EngineImageStore, runtime: any Runtime) {
+    public init(
+        images: EngineImageStore,
+        runtime: any Runtime,
+        networks: NetworkManager = NetworkManager()
+    ) {
         self.images = images
         self.containers = EngineContainerManager(runtime: runtime)
+        self.networks = networks
+    }
+
+    public func createNetwork(_ request: DockerNetworkCreateRequest) async throws -> DockerNetworkCreateResponse {
+        let configuration = try networkConfiguration(from: request)
+        let record = try await networks.create(
+            name: configuration.name,
+            subnet: configuration.subnet,
+            labels: configuration.labels
+        )
+        return DockerNetworkCreateResponse(id: record.id.rawValue)
+    }
+
+    public func listNetworks() async -> [DockerNetworkSummary] {
+        (await networks.allNetworks()).map(networkSummary(from:))
+    }
+
+    public func inspectNetwork(_ identifier: String) async throws -> DockerNetworkInspection {
+        let network = try await networks.resolve(identifier)
+        let containers = Dictionary(
+            uniqueKeysWithValues: network.attachments.values.map { attachment in
+                (
+                    attachment.containerID.rawValue,
+                    DockerNetworkContainer(
+                        name: attachment.containerName.rawValue,
+                        endpointID: attachment.containerID.rawValue,
+                        ipv4Address: "\(attachment.ipv4Address)/\(network.subnet.prefixLength)"
+                    )
+                )
+            }
+        )
+        return DockerNetworkInspection(summary: networkSummary(from: network), containers: containers)
+    }
+
+    public func removeNetwork(_ identifier: String) async throws {
+        let network = try await networks.resolve(identifier)
+        try await networks.remove(network.id)
     }
 
     public func pull(image rawReference: String, tag: String?) async throws -> DockerImagePullProgress {
@@ -23,6 +66,12 @@ public actor DockerEngine {
     }
 
     public func create(_ request: DockerContainerCreateRequest, requestedName: String?) async throws -> DockerContainerCreateResponse {
+        guard request.publishedPorts.isEmpty else {
+            throw DockerEngineError.publishedPortsRequireNetworkRuntime
+        }
+        guard request.networkMode == nil || request.networkMode?.isEmpty == true || request.networkMode == "default" || request.networkMode == "none" else {
+            throw DockerEngineError.networkAttachmentRequiresNetworkRuntime
+        }
         let image = ImageReference(request.image).canonicalDockerReference()
         guard try await images.image(for: image) != nil else {
             throw DockerEngineError.imageNotFound(image)
@@ -237,6 +286,85 @@ public actor DockerEngine {
         try await containers.selector(matching: identifier)
     }
 
+    private func networkSummary(from record: NetworkRecord) -> DockerNetworkSummary {
+        DockerNetworkSummary(
+            name: record.name.rawValue,
+            id: record.id.rawValue,
+            created: Self.format(record.createdAt),
+            ipam: DockerNetworkIPAMResponse(
+                configurations: [
+                    DockerNetworkIPAMConfigurationResponse(
+                        subnet: record.subnet.description,
+                        gateway: record.subnet.gateway.description
+                    )
+                ]
+            ),
+            labels: record.labels.values
+        )
+    }
+
+    private func networkConfiguration(from request: DockerNetworkCreateRequest) throws -> NetworkConfiguration {
+        guard request.driver == nil || request.driver?.isEmpty == true || request.driver == "bridge" else {
+            throw DockerEngineError.unsupportedNetworkDriver(request.driver ?? "")
+        }
+        guard request.enableIPv4 else {
+            throw DockerEngineError.unsupportedNetworkFeature(.ipv4Disabled)
+        }
+        guard !request.enableIPv6 else {
+            throw DockerEngineError.unsupportedNetworkFeature(.ipv6)
+        }
+        guard !request.internalNetwork else {
+            throw DockerEngineError.unsupportedNetworkFeature(.internalNetwork)
+        }
+        guard !request.attachable else {
+            throw DockerEngineError.unsupportedNetworkFeature(.attachable)
+        }
+        guard !request.ingress else {
+            throw DockerEngineError.unsupportedNetworkFeature(.ingress)
+        }
+        guard !request.configOnly else {
+            throw DockerEngineError.unsupportedNetworkFeature(.configOnly)
+        }
+        guard request.options.isEmpty else {
+            throw DockerEngineError.unsupportedNetworkFeature(.driverOptions)
+        }
+
+        let subnet: IPv4Subnet?
+        if let ipam = request.ipam {
+            guard ipam.driver == nil || ipam.driver?.isEmpty == true || ipam.driver == "default" else {
+                throw DockerEngineError.unsupportedNetworkIPAMDriver(ipam.driver ?? "")
+            }
+            guard ipam.configurations.count <= 1 else {
+                throw DockerEngineError.invalidNetworkConfiguration
+            }
+            if let configuration = ipam.configurations.first {
+                guard configuration.ipRange == nil, configuration.auxiliaryAddresses.isEmpty else {
+                    throw DockerEngineError.unsupportedNetworkFeature(.ipRangeOrAuxiliaryAddress)
+                }
+                guard let cidr = configuration.subnet else {
+                    throw DockerEngineError.invalidNetworkConfiguration
+                }
+                let parsedSubnet = try IPv4Subnet(cidr: cidr)
+                if let rawGateway = configuration.gateway {
+                    guard try IPv4Address(rawGateway) == parsedSubnet.gateway else {
+                        throw DockerEngineError.invalidNetworkConfiguration
+                    }
+                }
+                subnet = parsedSubnet
+            } else {
+                subnet = nil
+            }
+        } else {
+            subnet = nil
+        }
+
+        return NetworkConfiguration(
+            name: try NetworkName(request.name),
+            subnet: subnet,
+            labels: NetworkLabels(request.labels)
+        )
+    }
+
     private func summary(from record: ContainerRecord) -> DockerContainerSummary {
         DockerContainerSummary(
             id: record.id.rawValue,
@@ -372,10 +500,33 @@ private extension ProcessOutputChunk {
     }
 }
 
+private struct NetworkConfiguration: Sendable {
+    let name: NetworkName
+    let subnet: IPv4Subnet?
+    let labels: NetworkLabels
+}
+
 public enum DockerEngineError: Error, Sendable {
     case imageNotFound(ImageReference)
     case commandRequired(ImageReference)
     case invalidRequest
+    case unsupportedNetworkDriver(String)
+    case unsupportedNetworkIPAMDriver(String)
+    case unsupportedNetworkFeature(DockerNetworkFeature)
+    case invalidNetworkConfiguration
+    case publishedPortsRequireNetworkRuntime
+    case networkAttachmentRequiresNetworkRuntime
+}
+
+public enum DockerNetworkFeature: Sendable, Equatable {
+    case ipv4Disabled
+    case ipv6
+    case internalNetwork
+    case attachable
+    case ingress
+    case configOnly
+    case driverOptions
+    case ipRangeOrAuxiliaryAddress
 }
 
 public enum DockerSignal: Sendable, Equatable {
@@ -409,6 +560,32 @@ public enum DockerSignal: Sendable, Equatable {
 
 public enum DockerEngineRoutes {
     public static func register(on router: Router, engine: DockerEngine) async {
+        await router.register(method: .post, path: "/networks/create") { request in
+            do {
+                let create = try JSONDecoder().decode(DockerNetworkCreateRequest.self, from: request.body)
+                return .json(status: 201, value: try await engine.createNetwork(create))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .get, path: "/networks") { _ in
+            .json(value: await engine.listNetworks())
+        }
+        await router.register(method: .get, path: "/networks/{id}") { request in
+            do {
+                return .json(value: try await engine.inspectNetwork(request.pathParameters["id"]!))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .delete, path: "/networks/{id}") { request in
+            do {
+                try await engine.removeNetwork(request.pathParameters["id"]!)
+                return HTTPResponse(statusCode: 204)
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
         await router.register(method: .post, path: "/images/create") { request in
             do {
                 guard let image = request.queryValue(named: "fromImage") else {
@@ -544,8 +721,47 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         .json(status: 409, value: DockerError("cannot remove a running container"))
     case EngineContainerManagerError.notRunning:
         .json(status: 304, value: DockerError("container is not running"))
+    case NetworkManagerError.notFound:
+        .json(status: 404, value: DockerError("network not found"))
+    case NetworkManagerError.nameInUse:
+        .json(status: 409, value: DockerError("network name is already in use"))
+    case NetworkManagerError.subnetOverlaps:
+        .json(status: 409, value: DockerError("network subnet overlaps an existing network"))
+    case NetworkManagerError.hasAttachments:
+        .json(status: 403, value: DockerError("network has active endpoints"))
+    case DockerEngineError.unsupportedNetworkDriver(let driver):
+        .json(status: 400, value: DockerError("network driver \(driver) is not supported"))
+    case DockerEngineError.unsupportedNetworkIPAMDriver(let driver):
+        .json(status: 400, value: DockerError("IPAM driver \(driver) is not supported"))
+    case DockerEngineError.unsupportedNetworkFeature(let feature):
+        .json(status: 400, value: DockerError("network feature \(feature.message) is not supported"))
+    case DockerEngineError.invalidNetworkConfiguration, NetworkNameError.invalid, IPv4AddressError.invalid, IPv4SubnetError.invalid, IPv4SubnetError.hostBitsSet:
+        .json(status: 400, value: DockerError("invalid network configuration"))
+    case DockerEngineError.publishedPortsRequireNetworkRuntime:
+        .json(status: 400, value: DockerError("published ports require native vmnet networking"))
+    case DockerEngineError.networkAttachmentRequiresNetworkRuntime:
+        .json(status: 400, value: DockerError("container network attachment requires native vmnet networking"))
+    case DockerContainerAPIError.invalidPortBinding:
+        .json(status: 400, value: DockerError("invalid port binding"))
+    case DockerContainerAPIError.unsupportedPublishedHostAddress(let address):
+        .json(status: 400, value: DockerError("published host address \(address) is not supported; use 127.0.0.1"))
     default:
         .json(status: 500, value: DockerError("internal engine error"))
+    }
+}
+
+private extension DockerNetworkFeature {
+    var message: String {
+        switch self {
+        case .ipv4Disabled: "disabled IPv4"
+        case .ipv6: "IPv6"
+        case .internalNetwork: "internal network"
+        case .attachable: "attachable network"
+        case .ingress: "ingress network"
+        case .configOnly: "config-only network"
+        case .driverOptions: "driver options"
+        case .ipRangeOrAuxiliaryAddress: "IP range or auxiliary addresses"
+        }
     }
 }
 
