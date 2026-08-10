@@ -111,6 +111,27 @@ func containerCreateStillRequiresAnExistingImageBeforePublishingPorts() async th
     #expect(error["message"] as? String == "No such image: docker.io/library/missing:latest")
 }
 
+@Test
+func dockerBuildRouteReportsTheMissingBuildKitBackendPrecisely() async throws {
+    let router = await EngineRoutes.makeRouter()
+    let engine = DockerEngine(
+        images: EngineImageStore(nativeStore: .default),
+        runtime: UnavailableRuntime()
+    )
+    await DockerEngineRoutes.register(on: router, engine: engine)
+
+    let response = await router.respond(
+        to: HTTPRequest(
+            method: .post,
+            path: "/build?t=example:latest",
+            body: Data("tar-context".utf8)
+        )
+    )
+    #expect(response.statusCode == 501)
+    let object = try #require(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
+    #expect(object["message"] as? String == "Dockerfile builds require a running BuildKit backend")
+}
+
 private struct UnavailableRuntime: Runtime {
     func prepare(_ specification: RuntimeSpecification) async throws { _ = specification; throw RuntimeError.notImplemented }
     func start(_ containerID: ContainerID) async throws { _ = containerID; throw RuntimeError.notImplemented }

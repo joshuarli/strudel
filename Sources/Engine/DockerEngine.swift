@@ -1119,6 +1119,24 @@ public enum DockerEngineRoutes {
                 return dockerResponse(for: error)
             }
         }
+        await router.register(method: .post, path: "/build") { request in
+            do {
+                guard request.body.isEmpty == false else {
+                    throw DockerBuildAPIError.contextArchiveRequiresBuildKit
+                }
+                let rawTag = request.queryValue(named: "t")
+                guard let rawTag, !rawTag.isEmpty else {
+                    throw DockerBuildAPIError.missingTag
+                }
+                _ = DockerBuildRequest(tag: ImageReference(rawTag))
+                throw DockerBuildAPIError.contextArchiveRequiresBuildKit
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .post, path: "/build/prune") { _ in
+            dockerResponse(for: DockerBuildAPIError.contextArchiveRequiresBuildKit)
+        }
         await router.register(method: .post, path: "/images/create") { request in
             do {
                 let create = try request.imageCreateRequest()
@@ -1375,83 +1393,86 @@ private extension HTTPRequest {
 
 private func dockerResponse(for error: Error) -> HTTPResponse {
     switch error {
+    case let error as DockerBuildAPIError:
+        let status = error == .contextArchiveRequiresBuildKit ? 501 : 400
+        return .json(status: status, value: DockerError(error.message))
     case let error as DockerImageAPIError:
-        .json(status: 400, value: DockerError(error.message))
+        return .json(status: 400, value: DockerError(error.message))
     case DockerEngineError.imageNotFound(let image):
-        .json(status: 404, value: DockerError("No such image: \(image.rawValue)"))
+        return .json(status: 404, value: DockerError("No such image: \(image.rawValue)"))
     case DockerEngineError.imageMetadataUnavailable(let image):
-        .json(status: 500, value: DockerError("image metadata is unavailable for \(image.rawValue)"))
+        return .json(status: 500, value: DockerError("image metadata is unavailable for \(image.rawValue)"))
     case DockerEngineError.commandRequired(let image):
-        .json(status: 400, value: DockerError("No command specified for image \(image.rawValue)"))
+        return .json(status: 400, value: DockerError("No command specified for image \(image.rawValue)"))
     case EngineContainerManagerError.notFound:
-        .json(status: 404, value: DockerError("No such container"))
+        return .json(status: 404, value: DockerError("No such container"))
     case EngineContainerManagerError.runningContainerCannotBeRemoved:
-        .json(status: 409, value: DockerError("cannot remove a running container"))
+        return .json(status: 409, value: DockerError("cannot remove a running container"))
     case EngineContainerManagerError.notRunning:
-        .json(status: 304, value: DockerError("container is not running"))
+        return .json(status: 304, value: DockerError("container is not running"))
     case NetworkManagerError.notFound:
-        .json(status: 404, value: DockerError("network not found"))
+        return .json(status: 404, value: DockerError("network not found"))
     case NetworkManagerError.nameInUse:
-        .json(status: 409, value: DockerError("network name is already in use"))
+        return .json(status: 409, value: DockerError("network name is already in use"))
     case NetworkManagerError.subnetOverlaps:
-        .json(status: 409, value: DockerError("network subnet overlaps an existing network"))
+        return .json(status: 409, value: DockerError("network subnet overlaps an existing network"))
     case NetworkManagerError.hasAttachments:
-        .json(status: 403, value: DockerError("network has active endpoints"))
+        return .json(status: 403, value: DockerError("network has active endpoints"))
     case NetworkManagerError.ambiguousIDPrefix:
-        .json(status: 400, value: DockerError("network identifier is ambiguous"))
+        return .json(status: 400, value: DockerError("network identifier is ambiguous"))
     case NetworkManagerError.identifierInUse:
-        .json(status: 409, value: DockerError("network identifier is already in use"))
+        return .json(status: 409, value: DockerError("network identifier is already in use"))
     case NetworkAttachmentError.alreadyAttached, NetworkAttachmentError.addressInUse,
          NetworkAttachmentError.addressOutsideSubnet, NetworkAttachmentError.duplicateAlias:
-        .json(status: 409, value: DockerError("network endpoint conflicts with an existing attachment"))
+        return .json(status: 409, value: DockerError("network endpoint conflicts with an existing attachment"))
     case NetworkAttachmentError.notAttached:
-        .json(status: 404, value: DockerError("network endpoint is not attached"))
+        return .json(status: 404, value: DockerError("network endpoint is not attached"))
     case DockerEngineError.unsupportedNetworkDriver(let driver):
-        .json(status: 400, value: DockerError("network driver \(driver) is not supported"))
+        return .json(status: 400, value: DockerError("network driver \(driver) is not supported"))
     case DockerEngineError.unsupportedNetworkIPAMDriver(let driver):
-        .json(status: 400, value: DockerError("IPAM driver \(driver) is not supported"))
+        return .json(status: 400, value: DockerError("IPAM driver \(driver) is not supported"))
     case DockerEngineError.unsupportedNetworkFeature(let feature):
-        .json(status: 400, value: DockerError("network feature \(feature.message) is not supported"))
+        return .json(status: 400, value: DockerError("network feature \(feature.message) is not supported"))
     case DockerEngineError.invalidNetworkConfiguration, NetworkNameError.invalid, IPv4AddressError.invalid, IPv4SubnetError.invalid, IPv4SubnetError.hostBitsSet:
-        .json(status: 400, value: DockerError("invalid network configuration"))
+        return .json(status: 400, value: DockerError("invalid network configuration"))
     case DockerEngineError.unsupportedNetworkMode(let mode):
-        .json(status: 400, value: DockerError("network mode " + mode + " is not supported"))
+        return .json(status: 400, value: DockerError("network mode " + mode + " is not supported"))
     case DockerEngineError.multipleNetworkAttachmentsUnsupported:
-        .json(status: 400, value: DockerError("multiple network attachments are not supported for one container"))
+        return .json(status: 400, value: DockerError("multiple network attachments are not supported for one container"))
     case DockerEngineError.publishedPortsRequireNetworkingDataPlane:
-        .json(status: 400, value: DockerError("published ports require a runtime networking data plane"))
+        return .json(status: 400, value: DockerError("published ports require a runtime networking data plane"))
     case DockerEngineError.invalidMount(let mount):
-        .json(status: 400, value: DockerError("invalid mount: " + mount))
+        return .json(status: 400, value: DockerError("invalid mount: " + mount))
     case DockerEngineError.unsupportedMountType(let type):
-        .json(status: 400, value: DockerError("mount type " + type.rawValue + " is not supported"))
+        return .json(status: 400, value: DockerError("mount type " + type.rawValue + " is not supported"))
     case let error as DockerVolumeAPIError:
         switch error {
         case .unsupportedDriver(let driver):
-            .json(status: 400, value: DockerError("volume driver " + driver + " is not supported"))
+            return .json(status: 400, value: DockerError("volume driver " + driver + " is not supported"))
         }
     case VolumeManagerError.notFound:
-        .json(status: 404, value: DockerError("volume not found"))
+        return .json(status: 404, value: DockerError("volume not found"))
     case VolumeManagerError.nameInUse:
-        .json(status: 409, value: DockerError("volume name is already in use"))
+        return .json(status: 409, value: DockerError("volume name is already in use"))
     case VolumeManagerError.driverMismatch:
-        .json(status: 409, value: DockerError("volume driver does not match existing volume"))
+        return .json(status: 409, value: DockerError("volume driver does not match existing volume"))
     case LocalVolumeNameError.empty, LocalVolumeNameError.invalid, LocalVolumeNameError.tooLong,
          HostPathError.notAFileURL, HostPathError.notAbsolute, HostPathError.containsNUL,
          ContainerPathError.empty, ContainerPathError.notAbsolute, ContainerPathError.containsNUL,
          ContainerPathError.escapesRoot, BindMountError.sourceNotFound:
-        .json(status: 400, value: DockerError("invalid volume or mount path"))
+        return .json(status: 400, value: DockerError("invalid volume or mount path"))
     case PortForwarderError.unsupportedTransport(let transport):
-        .json(status: 400, value: DockerError("published transport " + transport.rawValue + " is not supported"))
+        return .json(status: 400, value: DockerError("published transport " + transport.rawValue + " is not supported"))
     case PortForwarderError.hostPortInUse(let port):
-        .json(status: 409, value: DockerError("port " + String(port) + " is already allocated"))
+        return .json(status: 409, value: DockerError("port " + String(port) + " is already allocated"))
     case PortForwarderError.invalidContainerPort, PortForwarderError.listenerDidNotBind:
-        .json(status: 400, value: DockerError("invalid published port"))
+        return .json(status: 400, value: DockerError("invalid published port"))
     case DockerContainerAPIError.invalidPortBinding:
-        .json(status: 400, value: DockerError("invalid port binding"))
+        return .json(status: 400, value: DockerError("invalid port binding"))
     case DockerContainerAPIError.unsupportedPublishedHostAddress(let address):
-        .json(status: 400, value: DockerError("published host address \(address) is not supported; use 127.0.0.1"))
+        return .json(status: 400, value: DockerError("published host address \(address) is not supported; use 127.0.0.1"))
     default:
-        .json(status: 500, value: DockerError("internal engine error"))
+        return .json(status: 500, value: DockerError("internal engine error"))
     }
 }
 

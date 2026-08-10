@@ -188,6 +188,7 @@ public struct HTTPResponse: Sendable, Equatable {
         case 404: "Not Found"
         case 409: "Conflict"
         case 500: "Internal Server Error"
+        case 501: "Not Implemented"
         case 505: "HTTP Version Not Supported"
         default: ""
         }
