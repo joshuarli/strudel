@@ -89,7 +89,7 @@ let package = Package(
         ),
         .target(
             name: "State",
-            dependencies: ["EngineModel"],
+            dependencies: ["EngineModel", "Build"],
             path: "Sources/State",
             swiftSettings: swift6Settings + releaseSettings
         ),
@@ -117,7 +117,7 @@ let package = Package(
         ),
         .testTarget(
             name: "StateTests",
-            dependencies: ["State", "EngineModel"],
+            dependencies: ["State", "EngineModel", "Build"],
             path: "Tests/StateTests",
             swiftSettings: swift6Settings
         ),
@@ -131,6 +131,12 @@ let package = Package(
             name: "NetworkingTests",
             dependencies: ["Networking", "EngineModel"],
             path: "Tests/NetworkingTests",
+            swiftSettings: swift6Settings
+        ),
+        .testTarget(
+            name: "VolumesTests",
+            dependencies: ["Volumes", "EngineModel"],
+            path: "Tests/VolumesTests",
             swiftSettings: swift6Settings
         ),
         .testTarget(
