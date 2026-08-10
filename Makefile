@@ -17,10 +17,14 @@ IMAGE ?= strudel-benchmark:latest
 PULL_IMAGE ?= alpine:3.20
 COMPOSE_ARGS ?= up --build -d
 ITERATIONS ?= 3
+WARM_PULL_ITERATIONS ?= 3
 BENCHMARK_COMPOSE ?= 1
 BENCHMARK_PULL ?= 1
 COMPOSE_SCALE ?= 1
 STATS_ENABLED ?= 1
+WARM_BUILD_ENABLED ?= 1
+CACHE_BUILD_ENABLED ?= 1
+CACHE_BUILD_ITERATIONS ?= 3
 NATIVE_BENCHMARK_STATE_DIR ?= $(STATE_DIR)/benchmark-native
 PROFILE_DIR ?= .build/profiles
 PROFILE_SECONDS ?= 20
@@ -42,7 +46,7 @@ help:
 		'make env         Print shell exports for Docker and Buildx' \
 		'make builder     Register Strudel BuildKit as a remote builder' \
 		'make compose     Run Compose with Strudel and the remote builder' \
-		'make benchmark   Measure pull, Docker lifecycle, and Compose operations' \
+		'make benchmark   Measure cold/warm pulls, builds, lifecycle, and Compose operations' \
 		'make benchmark COMPOSE_SCALE=10  Measure Compose fan-out' \
 		'make benchmark-native  Time the direct Containerization baseline' \
 		'make profile     Record a Time Profiler or Allocations trace' \
@@ -114,10 +118,14 @@ benchmark: sign
 		IMAGE="$(IMAGE)" \
 		PULL_IMAGE="$(PULL_IMAGE)" \
 		ITERATIONS="$(ITERATIONS)" \
+		WARM_PULL_ITERATIONS="$(WARM_PULL_ITERATIONS)" \
 		BENCHMARK_COMPOSE="$(BENCHMARK_COMPOSE)" \
 		BENCHMARK_PULL="$(BENCHMARK_PULL)" \
 		COMPOSE_SCALE="$(COMPOSE_SCALE)" \
 		STATS_ENABLED="$(STATS_ENABLED)" \
+		WARM_BUILD_ENABLED="$(WARM_BUILD_ENABLED)" \
+		CACHE_BUILD_ENABLED="$(CACHE_BUILD_ENABLED)" \
+		CACHE_BUILD_ITERATIONS="$(CACHE_BUILD_ITERATIONS)" \
 		RESULTS_FILE="$(RESULTS_FILE)"
 
 benchmark-run:
@@ -129,10 +137,14 @@ benchmark-run:
 	IMAGE="$(IMAGE)" \
 	PULL_IMAGE="$(PULL_IMAGE)" \
 	ITERATIONS="$(ITERATIONS)" \
+	WARM_PULL_ITERATIONS="$(WARM_PULL_ITERATIONS)" \
 	COMPOSE_ENABLED="$(BENCHMARK_COMPOSE)" \
 	PULL_ENABLED="$(BENCHMARK_PULL)" \
 	COMPOSE_SCALE="$(COMPOSE_SCALE)" \
 	STATS_ENABLED="$(STATS_ENABLED)" \
+	WARM_BUILD_ENABLED="$(WARM_BUILD_ENABLED)" \
+	CACHE_BUILD_ENABLED="$(CACHE_BUILD_ENABLED)" \
+	CACHE_BUILD_ITERATIONS="$(CACHE_BUILD_ITERATIONS)" \
 		RESULTS_FILE="$(RESULTS_FILE)" \
 		./Scripts/benchmark.sh
 

@@ -59,18 +59,65 @@ func buildKitBuildRequestKeepsDockerfileAndFrontendOptionsTyped() throws {
         dockerfile: dockerfile,
         buildArguments: ["VERSION": "1.2.3"],
         target: "runtime",
-        noCache: true
+        noCache: true,
+        cacheImports: ["type=local,src=/tmp/cache"],
+        cacheExports: ["type=local,dest=/tmp/cache"]
     )
     #expect(request.dockerfile == dockerfile)
     #expect(request.buildArguments == ["VERSION": "1.2.3"])
     #expect(request.target == "runtime")
     #expect(request.noCache)
+    #expect(request.cacheImports == ["type=local,src=/tmp/cache"])
+    #expect(request.cacheExports == ["type=local,dest=/tmp/cache"])
 
     #expect(throws: BuildKitBuildRequestError.invalidDockerfilePath) {
         _ = try BuildKitDockerfilePath("../Dockerfile")
     }
     #expect(throws: BuildKitBuildRequestError.invalidDockerfilePath) {
         _ = try BuildKitDockerfilePath("/tmp/Dockerfile")
+    }
+}
+
+@Test
+func buildKitCacheRecordsDecodeBuildctlWireCases() throws {
+    let legacy = try JSONDecoder().decode(
+        BuildKitCacheRecord.self,
+        from: Data(
+            """
+            {
+              "ID":"cache-id",
+              "Parents":["parent-id"],
+              "Type":"regular",
+              "Description":"layer",
+              "InUse":false,
+              "Shared":true,
+              "Size":4096,
+              "CreatedAt":"2026-01-01T00:00:00Z",
+              "LastUsedAt":"2026-01-02T00:00:00Z",
+              "UsageCount":2
+            }
+            """.utf8
+        )
+    )
+
+    #expect(legacy.id == "cache-id")
+    #expect(legacy.parents == ["parent-id"])
+    #expect(legacy.sizeBytes == 4096)
+    #expect(legacy.usageCount == 2)
+
+    let encoded = try JSONEncoder().encode(legacy)
+    let object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    #expect(object["id"] as? String == "cache-id")
+    #expect(object["size"] as? Int == 4096)
+}
+
+@Test
+func buildKitCachePruneRequestRejectsUnsafeStorageAndFilters() {
+    #expect(throws: BuildKitCacheRequestError.negativeStorageLimit) {
+        _ = try BuildKitCachePruneRequest(keepStorageBytes: -1)
+    }
+    #expect(throws: BuildKitCacheRequestError.invalidFilter) {
+        _ = try BuildKitCachePruneRequest(filters: ["type": ["regular\0"]])
     }
 }
 
@@ -231,6 +278,39 @@ func buildRequestIsTypedAndRunningManagerRefusesUnintegratedBuildExecution() asy
     }
 }
 
+@Test
+func buildKitManagerForwardsCacheInspectionAndPruneToRunningGuest() async throws {
+    let configuration = try makeConfiguration()
+    let guestEndpoint = BuildKitRemoteEndpoint(
+        unixSocket: try BuildKitSocketPath(path: "/tmp/strudel-buildkit-guest.sock")
+    )
+    let guest = BuildKitGuest(identifier: configuration.identifier, endpoint: guestEndpoint)
+    let runtime = RecordingGuestRuntime(guest: guest)
+    let manager = try BuildKitManager(
+        configuration: configuration,
+        runtime: runtime,
+        bridge: RecordingTransportBridge(
+            handle: BuildKitTransportBridgeHandle(
+                listeningAt: configuration.publicEndpoint,
+                upstream: guestEndpoint
+            )
+        )
+    )
+    try await manager.start()
+
+    let records = try await manager.cacheDiskUsage()
+    #expect(records.count == 1)
+    #expect(records[0].id == "cache-record")
+
+    let request = try BuildKitCachePruneRequest(all: true, keepStorageBytes: 4_096)
+    let result = try await manager.pruneCache(request)
+    #expect(result.deletedCacheIDs == ["cache-record"])
+    #expect(result.spaceReclaimedBytes == 4_096)
+    #expect(await runtime.cacheUsageCount == 1)
+    #expect(await runtime.pruneCount == 1)
+    #expect(await runtime.lastPruneRequest == request)
+}
+
 private func makeConfiguration() throws -> BuildKitConfiguration {
     BuildKitConfiguration(
         identifier: try BuildKitVMIdentifier("strudel-buildkit"),
@@ -243,6 +323,9 @@ private actor RecordingGuestRuntime: BuildKitGuestRuntime {
     let guest: BuildKitGuest
     private(set) var startCount = 0
     private(set) var stopCount = 0
+    private(set) var cacheUsageCount = 0
+    private(set) var pruneCount = 0
+    private(set) var lastPruneRequest: BuildKitCachePruneRequest?
 
     init(guest: BuildKitGuest) {
         self.guest = guest
@@ -257,6 +340,34 @@ private actor RecordingGuestRuntime: BuildKitGuestRuntime {
     func stop(_ guest: BuildKitGuest) async throws {
         #expect(guest == self.guest)
         stopCount += 1
+    }
+
+    func diskUsage(configuration: BuildKitConfiguration) async throws -> [BuildKitCacheRecord] {
+        #expect(configuration.identifier == guest.identifier)
+        cacheUsageCount += 1
+        return [BuildKitCacheRecord(
+            id: "cache-record",
+            type: "regular",
+            description: "test cache",
+            inUse: false,
+            shared: false,
+            sizeBytes: 4_096,
+            createdAt: "2026-01-01T00:00:00Z",
+            usageCount: 1
+        )]
+    }
+
+    func prune(
+        _ request: BuildKitCachePruneRequest,
+        configuration: BuildKitConfiguration
+    ) async throws -> BuildKitCachePruneResult {
+        #expect(configuration.identifier == guest.identifier)
+        pruneCount += 1
+        lastPruneRequest = request
+        return BuildKitCachePruneResult(
+            deletedCacheIDs: ["cache-record"],
+            spaceReclaimedBytes: 4_096
+        )
     }
 }
 

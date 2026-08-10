@@ -1,22 +1,24 @@
-timestamp,operation,wall_seconds,client_max_rss_mib,notes
-2026-08-09,image pull alpine:3.20,0.64,45.2,live ARM64 daemon
-2026-08-09,compose up --build,1.29,70.6,live ARM64 daemon
-2026-08-09,compose ps,0.07,49.9,live ARM64 daemon
-2026-08-09,compose exec,0.09,45.9,live ARM64 daemon
-2026-08-09,compose logs,0.07,49.7,live ARM64 daemon
-2026-08-09,compose down -v,0.14,49.4,live ARM64 daemon
-2026-08-09,Docker API version,0.02,45.6,live ARM64 daemon
-2026-08-09,volume create,0.02,45.8,live ARM64 daemon
-2026-08-09,container create + native preparation,0.05,44.9,live ARM64 daemon
-2026-08-09,container start + native process launch,0.30,45.3,live ARM64 daemon
-2026-08-09,container exec,0.045,46.0,live ARM64 daemon
-2026-08-09,container logs,0.02,45.5,live ARM64 daemon
-2026-08-09,container stop + native teardown,0.06,45.9,live ARM64 daemon
-2026-08-09,container metadata removal,0.02,46.0,live ARM64 daemon
-2026-08-09,compose up --build scale=1,0.83,60.3,live ARM64 daemon; resource-aware fixture; warm BuildKit
-2026-08-09,compose ps,0.07,50.1,live ARM64 daemon; resource-aware fixture
-2026-08-09,compose exec,0.09,45.8,live ARM64 daemon; resource-aware fixture
-2026-08-09,compose logs,0.07,49.7,live ARM64 daemon; resource-aware fixture
-2026-08-09,compose down -v,0.10,49.9,live ARM64 daemon; resource-aware fixture
-2026-08-09,container inspect resources,0.02,45.1,live ARM64 daemon; memory/cpus/read-only/tmpfs
-2026-08-09,container stats snapshot,0.02,45.4,live ARM64 daemon; memory/cpus/read-only/tmpfs
+timestamp,operation,wall_seconds,client_max_rss_bytes
+2026-08-10T08:08:05Z,image pull alpine:3.20,0.71,47284224
+2026-08-10T08:08:06Z,image pull warm round 1 alpine:3.20,0.62,47169536
+2026-08-10T08:08:07Z,image pull warm round 2 alpine:3.20,0.75,47644672
+2026-08-10T08:08:08Z,compose up --build scale=1,1.32,66289664
+2026-08-10T08:08:09Z,compose build warm cache,0.50,66813952
+2026-08-10T08:08:10Z,buildkit cache-mount build round 1,0.85,64356352
+2026-08-10T08:08:10Z,buildkit cache-mount build round 2,0.62,62750720
+2026-08-10T08:08:10Z,buildkit cache disk usage,0.06,49184768
+2026-08-10T08:08:10Z,compose ps,0.07,52068352
+2026-08-10T08:08:11Z,compose exec,0.09,47333376
+2026-08-10T08:08:11Z,compose logs,0.07,52264960
+2026-08-10T08:08:11Z,compose down -v,0.14,52232192
+2026-08-10T08:08:11Z,Docker API version,0.02,47366144
+2026-08-10T08:08:11Z,volume create,0.02,47906816
+2026-08-10T08:08:11Z,container create + native preparation,0.05,47169536
+2026-08-10T08:08:11Z,container start + native process launch,0.31,46694400
+2026-08-10T08:08:11Z,container inspect resources,0.02,47431680
+2026-08-10T08:08:11Z,container stats snapshot,0.03,47366144
+2026-08-10T08:08:11Z,container exec round 1,0.05,48463872
+2026-08-10T08:08:12Z,container exec round 2,0.05,47726592
+2026-08-10T08:08:12Z,container logs tail + timestamps,0.02,47923200
+2026-08-10T08:08:12Z,container stop + native teardown,0.04,47775744
+2026-08-10T08:08:12Z,container metadata removal,0.02,47529984

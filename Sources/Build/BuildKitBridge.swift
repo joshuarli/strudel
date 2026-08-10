@@ -166,6 +166,11 @@ public protocol BuildKitGuestRuntime: Sendable {
         configuration: BuildKitConfiguration
     ) async throws -> BuildKitBuildResult
     func discard(_ result: BuildKitBuildResult) async throws
+    func diskUsage(configuration: BuildKitConfiguration) async throws -> [BuildKitCacheRecord]
+    func prune(
+        _ request: BuildKitCachePruneRequest,
+        configuration: BuildKitConfiguration
+    ) async throws -> BuildKitCachePruneResult
 }
 
 public extension BuildKitGuestRuntime {
@@ -180,6 +185,20 @@ public extension BuildKitGuestRuntime {
 
     func discard(_ result: BuildKitBuildResult) async throws {
         _ = result
+    }
+
+    func diskUsage(configuration: BuildKitConfiguration) async throws -> [BuildKitCacheRecord] {
+        _ = configuration
+        throw BuildKitError.cacheUnavailable(.diskUsage)
+    }
+
+    func prune(
+        _ request: BuildKitCachePruneRequest,
+        configuration: BuildKitConfiguration
+    ) async throws -> BuildKitCachePruneResult {
+        _ = request
+        _ = configuration
+        throw BuildKitError.cacheUnavailable(.prune)
     }
 }
 

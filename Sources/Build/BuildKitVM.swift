@@ -21,6 +21,8 @@ public enum BuildKitLifecycleOperation: String, Codable, Equatable, Sendable {
     case stop
     case connect
     case build
+    case cacheDiskUsage
+    case cachePrune
 }
 
 /// The VM state machine is kept separate from the runtime adapter. This makes
@@ -102,6 +104,11 @@ public enum BuildKitBuildUnavailableReason: String, Codable, Equatable, Sendable
     case engineBuildIntegrationPending
 }
 
+public enum BuildKitCacheOperation: String, Codable, Equatable, Sendable {
+    case diskUsage
+    case prune
+}
+
 public enum BuildKitError: Error, Equatable, Sendable {
     case invalidOperation(BuildKitLifecycleOperation, state: BuildKitVMState)
     case runtimeUnavailable(BuildKitLifecycleOperation, reason: BuildKitRuntimeUnavailableReason)
@@ -110,4 +117,5 @@ public enum BuildKitError: Error, Equatable, Sendable {
     case bridgeReturnedUnexpectedEndpoints
     case buildResultReferenceMismatch(expected: ImageReference, actual: ImageReference)
     case buildUnavailable(BuildKitBuildUnavailableReason)
+    case cacheUnavailable(BuildKitCacheOperation)
 }

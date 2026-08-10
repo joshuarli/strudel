@@ -209,6 +209,169 @@ public enum BuildKitEndpointError: Error, Equatable, Sendable {
     case missingAbsolutePath
 }
 
+/// One record returned by `buildctl du`. These are BuildKit's solver and
+/// snapshot records, not Docker image layers; keeping the distinction typed
+/// prevents cache-management endpoints from accidentally reporting image
+/// store data as build cache.
+public struct BuildKitCacheRecord: Codable, Equatable, Sendable {
+    public let id: String
+    public let parents: [String]
+    public let type: String
+    public let description: String
+    public let inUse: Bool
+    public let shared: Bool
+    public let sizeBytes: Int64
+    public let createdAt: String
+    public let lastUsedAt: String?
+    public let usageCount: Int
+
+    public init(
+        id: String,
+        parents: [String] = [],
+        type: String,
+        description: String,
+        inUse: Bool,
+        shared: Bool,
+        sizeBytes: Int64,
+        createdAt: String,
+        lastUsedAt: String? = nil,
+        usageCount: Int
+    ) {
+        self.id = id
+        self.parents = parents
+        self.type = type
+        self.description = description
+        self.inUse = inUse
+        self.shared = shared
+        self.sizeBytes = sizeBytes
+        self.createdAt = createdAt
+        self.lastUsedAt = lastUsedAt
+        self.usageCount = usageCount
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try values.decode(String.self, forAny: [.id, .legacyID]),
+            parents: try values.decodeIfPresent([String].self, forKey: .parents)
+                ?? values.decodeIfPresent([String].self, forKey: .legacyParents)
+                ?? [],
+            type: try values.decode(String.self, forAny: [.type, .legacyType]),
+            description: try values.decode(String.self, forAny: [.description, .legacyDescription]),
+            inUse: try values.decode(Bool.self, forAny: [.inUse, .legacyInUse]),
+            shared: try values.decode(Bool.self, forAny: [.shared, .legacyShared]),
+            sizeBytes: try values.decode(Int64.self, forAny: [.sizeBytes, .legacySize]),
+            createdAt: try values.decode(String.self, forAny: [.createdAt, .legacyCreatedAt]),
+            lastUsedAt: try values.decodeIfPresent(String.self, forKey: .lastUsedAt)
+                ?? values.decodeIfPresent(String.self, forKey: .legacyLastUsedAt),
+            usageCount: try values.decode(Int.self, forAny: [.usageCount, .legacyUsageCount])
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(parents, forKey: .parents)
+        try values.encode(type, forKey: .type)
+        try values.encode(description, forKey: .description)
+        try values.encode(inUse, forKey: .inUse)
+        try values.encode(shared, forKey: .shared)
+        try values.encode(sizeBytes, forKey: .sizeBytes)
+        try values.encode(createdAt, forKey: .createdAt)
+        try values.encodeIfPresent(lastUsedAt, forKey: .lastUsedAt)
+        try values.encode(usageCount, forKey: .usageCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id = "id"
+        case parents = "parents"
+        case type = "type"
+        case description = "description"
+        case inUse = "inUse"
+        case shared = "shared"
+        case sizeBytes = "size"
+        case createdAt = "createdAt"
+        case lastUsedAt = "lastUsedAt"
+        case usageCount = "usageCount"
+        case legacyID = "ID"
+        case legacyParents = "Parents"
+        case legacyType = "Type"
+        case legacyDescription = "Description"
+        case legacyInUse = "InUse"
+        case legacyShared = "Shared"
+        case legacySize = "Size"
+        case legacyCreatedAt = "CreatedAt"
+        case legacyLastUsedAt = "LastUsedAt"
+        case legacyUsageCount = "UsageCount"
+    }
+}
+
+private extension KeyedDecodingContainer where Key: CodingKey {
+    func decode<T: Decodable>(
+        _ type: T.Type,
+        forAny keys: [Key]
+    ) throws -> T {
+        for key in keys {
+            if let value = try decodeIfPresent(type, forKey: key) {
+                return value
+            }
+        }
+        throw DecodingError.keyNotFound(
+            keys[0],
+            DecodingError.Context(codingPath: codingPath, debugDescription: "missing required cache field")
+        )
+    }
+}
+
+public struct BuildKitCachePruneRequest: Equatable, Sendable {
+    public let all: Bool
+    public let keepStorageBytes: Int64?
+    public let reservedSpaceBytes: Int64?
+    public let maxUsedSpaceBytes: Int64?
+    public let minFreeSpaceBytes: Int64?
+    public let filters: [String: [String]]
+
+    public init(
+        all: Bool = false,
+        keepStorageBytes: Int64? = nil,
+        reservedSpaceBytes: Int64? = nil,
+        maxUsedSpaceBytes: Int64? = nil,
+        minFreeSpaceBytes: Int64? = nil,
+        filters: [String: [String]] = [:]
+    ) throws {
+        let byteValues = [keepStorageBytes, reservedSpaceBytes, maxUsedSpaceBytes, minFreeSpaceBytes]
+        guard byteValues.allSatisfy({ $0 == nil || $0! >= 0 }) else {
+            throw BuildKitCacheRequestError.negativeStorageLimit
+        }
+        let filterValues = filters.values.flatMap { $0 }
+        guard filters.keys.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }),
+              filterValues.allSatisfy({ !$0.contains("\0") }) else {
+            throw BuildKitCacheRequestError.invalidFilter
+        }
+        self.all = all
+        self.keepStorageBytes = keepStorageBytes
+        self.reservedSpaceBytes = reservedSpaceBytes
+        self.maxUsedSpaceBytes = maxUsedSpaceBytes
+        self.minFreeSpaceBytes = minFreeSpaceBytes
+        self.filters = filters
+    }
+}
+
+public struct BuildKitCachePruneResult: Equatable, Sendable {
+    public let deletedCacheIDs: [String]
+    public let spaceReclaimedBytes: Int64
+
+    public init(deletedCacheIDs: [String], spaceReclaimedBytes: Int64) {
+        self.deletedCacheIDs = deletedCacheIDs
+        self.spaceReclaimedBytes = spaceReclaimedBytes
+    }
+}
+
+public enum BuildKitCacheRequestError: Error, Equatable, Sendable {
+    case negativeStorageLimit
+    case invalidFilter
+}
+
 /// Configuration shared by the guest runtime and host transport bridge. The
 /// public socket is stable across a guest restart, while the state directory
 /// owns the persistent BuildKit cache and VM metadata.
@@ -302,6 +465,8 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
     public let buildArguments: [String: String]
     public let target: String?
     public let noCache: Bool
+    public let cacheImports: [String]
+    public let cacheExports: [String]
 
     public init(
         contextDirectory: URL,
@@ -309,7 +474,9 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
         dockerfile: BuildKitDockerfilePath = .default,
         buildArguments: [String: String] = [:],
         target: String? = nil,
-        noCache: Bool = false
+        noCache: Bool = false,
+        cacheImports: [String] = [],
+        cacheExports: [String] = []
     ) throws {
         guard contextDirectory.isFileURL,
               contextDirectory.host == nil,
@@ -329,6 +496,10 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
         guard buildArguments.keys.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }) else {
             throw BuildKitBuildRequestError.invalidBuildArgument
         }
+        guard cacheImports.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }),
+              cacheExports.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }) else {
+            throw BuildKitBuildRequestError.invalidCacheReference
+        }
         if let target {
             guard !target.isEmpty, !target.contains("\0") else {
                 throw BuildKitBuildRequestError.invalidBuildTarget
@@ -340,6 +511,8 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
         self.buildArguments = buildArguments
         self.target = target
         self.noCache = noCache
+        self.cacheImports = cacheImports
+        self.cacheExports = cacheExports
     }
 
     public func validateContextExists(fileManager: FileManager = .default) throws {
@@ -389,5 +562,6 @@ public enum BuildKitBuildRequestError: Error, Equatable, Sendable {
     case invalidDockerfilePath
     case invalidBuildArgument
     case invalidBuildTarget
+    case invalidCacheReference
     case outputIsNotAFileURL
 }

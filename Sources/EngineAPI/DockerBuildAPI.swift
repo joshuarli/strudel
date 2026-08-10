@@ -7,6 +7,8 @@ public enum DockerBuildAPIError: Error, Equatable, Sendable {
     case invalidTag(String)
     case invalidDockerfile(String)
     case invalidBuildArguments
+    case invalidCacheReference
+    case invalidBuildPruneRequest
     case contextArchiveRequiresBuildKit
 
     public var message: String {
@@ -19,6 +21,10 @@ public enum DockerBuildAPIError: Error, Equatable, Sendable {
             "invalid Dockerfile path: " + value
         case .invalidBuildArguments:
             "invalid build arguments"
+        case .invalidCacheReference:
+            "invalid BuildKit cache reference"
+        case .invalidBuildPruneRequest:
+            "invalid build cache prune request"
         case .contextArchiveRequiresBuildKit:
             "Dockerfile builds require a running BuildKit backend"
         }
@@ -34,30 +40,55 @@ public struct DockerBuildRequest: Sendable, Equatable {
     public let buildArguments: [String: String]
     public let target: String?
     public let noCache: Bool
+    public let cacheFrom: [String]
+    public let cacheTo: [String]
 
     public init(
         tag: ImageReference,
         dockerfile: BuildKitDockerfilePath = .default,
         buildArguments: [String: String] = [:],
         target: String? = nil,
-        noCache: Bool = false
+        noCache: Bool = false,
+        cacheFrom: [String] = [],
+        cacheTo: [String] = []
     ) {
         self.tag = tag.canonicalDockerReference()
         self.dockerfile = dockerfile
         self.buildArguments = buildArguments
         self.target = target
         self.noCache = noCache
+        self.cacheFrom = cacheFrom
+        self.cacheTo = cacheTo
     }
 
     public func validateForCurrentRuntime() throws {
         guard buildArguments.keys.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }) else {
             throw DockerBuildAPIError.invalidBuildArguments
         }
+        guard cacheFrom.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }),
+              cacheTo.allSatisfy({ !$0.isEmpty && !$0.contains("\0") }) else {
+            throw DockerBuildAPIError.invalidCacheReference
+        }
         if let target {
             guard !target.isEmpty, !target.contains("\0") else {
                 throw DockerBuildAPIError.invalidBuildArguments
             }
         }
+    }
+}
+
+public struct DockerBuildPruneResponse: Encodable, Sendable, Equatable {
+    public let cachesDeleted: [String]?
+    public let spaceReclaimed: Int64
+
+    public init(cachesDeleted: [String]?, spaceReclaimed: Int64) {
+        self.cachesDeleted = cachesDeleted
+        self.spaceReclaimed = spaceReclaimed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case cachesDeleted = "CachesDeleted"
+        case spaceReclaimed = "SpaceReclaimed"
     }
 }
 

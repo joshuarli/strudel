@@ -180,6 +180,27 @@ public actor BuildKitManager {
         try await runtime.discard(result)
     }
 
+    /// Returns BuildKit's content-addressed cache records without exposing
+    /// the guest filesystem layout to the Engine API.
+    public func cacheDiskUsage() async throws -> [BuildKitCacheRecord] {
+        guard case .running = vm.state else {
+            throw BuildKitError.invalidOperation(.cacheDiskUsage, state: vm.state)
+        }
+        return try await runtime.diskUsage(configuration: configuration)
+    }
+
+    /// Applies Docker builder-prune policy inside the BuildKit guest. The
+    /// manager owns the guest boundary; BuildKit remains the authority on
+    /// cache reachability and reclaimable bytes.
+    public func pruneCache(
+        _ request: BuildKitCachePruneRequest
+    ) async throws -> BuildKitCachePruneResult {
+        guard case .running = vm.state else {
+            throw BuildKitError.invalidOperation(.cachePrune, state: vm.state)
+        }
+        return try await runtime.prune(request, configuration: configuration)
+    }
+
     private func markFailed(after error: Error) throws {
         let failure: BuildKitVMFailure
         switch error {

@@ -7,12 +7,19 @@ BUILDER=${BUILDER:-strudel}
 IMAGE=${IMAGE:-strudel-benchmark:latest}
 PULL_IMAGE=${PULL_IMAGE:-alpine:3.20}
 ITERATIONS=${ITERATIONS:-3}
+WARM_PULL_ITERATIONS=${WARM_PULL_ITERATIONS:-3}
 COMPOSE_ENABLED=${COMPOSE_ENABLED:-1}
 PULL_ENABLED=${PULL_ENABLED:-1}
 COMPOSE_FILE=${COMPOSE_FILE:-Benchmarks/compose/compose.yaml}
 COMPOSE_PROJECT=${COMPOSE_PROJECT:-strudel-benchmark}
 COMPOSE_SCALE=${COMPOSE_SCALE:-1}
 STATS_ENABLED=${STATS_ENABLED:-1}
+WARM_BUILD_ENABLED=${WARM_BUILD_ENABLED:-1}
+CACHE_BUILD_ENABLED=${CACHE_BUILD_ENABLED:-1}
+CACHE_BUILD_ITERATIONS=${CACHE_BUILD_ITERATIONS:-3}
+CACHE_BUILD_CONTEXT=${CACHE_BUILD_CONTEXT:-Benchmarks/cache}
+CACHE_BUILD_DOCKERFILE=${CACHE_BUILD_DOCKERFILE:-Benchmarks/cache/Dockerfile}
+CACHE_BUILD_TAG=${CACHE_BUILD_TAG:-strudel-cache-benchmark:latest}
 RESULTS_FILE=${RESULTS_FILE:-}
 
 if [ -n "$RESULTS_FILE" ] && [ ! -e "$RESULTS_FILE" ]; then
@@ -68,6 +75,11 @@ printf '%s\n' "Compose builds the fixture image first; direct lifecycle timings 
 
 if [ "$PULL_ENABLED" = "1" ]; then
     time_docker "image pull $PULL_IMAGE" pull "$PULL_IMAGE"
+    i=1
+    while [ "$i" -le "$WARM_PULL_ITERATIONS" ]; do
+        time_docker "image pull warm round $i $PULL_IMAGE" pull "$PULL_IMAGE"
+        i=$((i + 1))
+    done
 fi
 
 if [ "$COMPOSE_ENABLED" = "1" ]; then
@@ -77,6 +89,36 @@ if [ "$COMPOSE_ENABLED" = "1" ]; then
         DOCKER_HOST="$ENGINE_HOST" \
         BUILDX_BUILDER="$BUILDER" \
         docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" up --build --scale app="$COMPOSE_SCALE" -d
+    if [ "$WARM_BUILD_ENABLED" = "1" ]; then
+        time_cmd "compose build warm cache" env \
+            DOCKER_HOST="$ENGINE_HOST" \
+            BUILDX_BUILDER="$BUILDER" \
+            docker compose -f "$COMPOSE_FILE" -p "$COMPOSE_PROJECT" build --quiet
+    fi
+    if [ "$CACHE_BUILD_ENABLED" = "1" ]; then
+        printf '\n%s\n' '=== BuildKit cache-mount path ==='
+        i=1
+        while [ "$i" -le "$CACHE_BUILD_ITERATIONS" ]; do
+            cache_output="/tmp/strudel-buildkit-cache-$$-$i.tar"
+            time_cmd "buildkit cache-mount build round $i" env \
+                DOCKER_HOST="$ENGINE_HOST" \
+                BUILDX_BUILDER="$BUILDER" \
+                docker buildx build \
+                    --builder "$BUILDER" \
+                    --progress quiet \
+                    --file "$CACHE_BUILD_DOCKERFILE" \
+                    --build-arg "CACHE_ROUND=$i" \
+                    --tag "$CACHE_BUILD_TAG" \
+                    --output "type=oci,dest=$cache_output" \
+                    "$CACHE_BUILD_CONTEXT"
+            rm -f "$cache_output"
+            i=$((i + 1))
+        done
+        time_cmd "buildkit cache disk usage" env \
+            DOCKER_HOST="$ENGINE_HOST" \
+            BUILDX_BUILDER="$BUILDER" \
+            docker buildx du
+    fi
     time_cmd "compose ps" env \
         DOCKER_HOST="$ENGINE_HOST" \
         BUILDX_BUILDER="$BUILDER" \

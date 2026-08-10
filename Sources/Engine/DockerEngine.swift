@@ -212,7 +212,9 @@ public actor DockerEngine {
                 dockerfile: request.dockerfile,
                 buildArguments: request.buildArguments,
                 target: request.target,
-                noCache: request.noCache
+                noCache: request.noCache,
+                cacheImports: request.cacheFrom,
+                cacheExports: request.cacheTo
             )
         )
         do {
@@ -225,6 +227,20 @@ public actor DockerEngine {
             try? await buildKit.discard(result)
             throw error
         }
+    }
+
+    public func pruneBuildCache(
+        _ request: BuildKitCachePruneRequest
+    ) async throws -> DockerBuildPruneResponse {
+        guard let buildKit else {
+            throw DockerEngineError.buildKitUnavailable
+        }
+        try await buildKit.startIfNeeded()
+        let result = try await buildKit.pruneCache(request)
+        return DockerBuildPruneResponse(
+            cachesDeleted: result.deletedCacheIDs.isEmpty ? nil : result.deletedCacheIDs,
+            spaceReclaimed: result.spaceReclaimedBytes
+        )
     }
 
     public func streamImageLoad(
@@ -1599,8 +1615,12 @@ public enum DockerEngineRoutes {
                 return dockerResponse(for: error)
             }
         }
-        await router.register(method: .post, path: "/build/prune") { _ in
-            dockerResponse(for: DockerBuildAPIError.contextArchiveRequiresBuildKit)
+        await router.register(method: .post, path: "/build/prune") { request in
+            do {
+                return .json(value: try await engine.pruneBuildCache(request.buildPruneRequest()))
+            } catch {
+                return dockerResponse(for: error)
+            }
         }
         await router.register(method: .post, path: "/images/create") { request in
             do {
@@ -1857,7 +1877,9 @@ private extension HTTPRequest {
             dockerfile: dockerfile,
             buildArguments: buildArguments,
             target: queryValue(named: "target").flatMap { $0.isEmpty ? nil : $0 },
-            noCache: boolQueryValue(named: "nocache")
+            noCache: boolQueryValue(named: "nocache"),
+            cacheFrom: try cacheReferences(named: "cachefrom"),
+            cacheTo: try cacheReferences(named: "cacheto")
         )
         try request.validateForCurrentRuntime()
         return request
@@ -1870,6 +1892,70 @@ private extension HTTPRequest {
     func boolQueryValue(named name: String) -> Bool {
         guard let value = queryValue(named: name) else { return false }
         return value == "1" || value.caseInsensitiveCompare("true") == .orderedSame
+    }
+
+    func cacheReferences(named name: String) throws -> [String] {
+        guard let rawValue = queryValue(named: name), !rawValue.isEmpty else {
+            return []
+        }
+        guard let data = rawValue.data(using: .utf8),
+              let references = try? JSONDecoder().decode([String].self, from: data) else {
+            throw DockerBuildAPIError.invalidCacheReference
+        }
+        return references
+    }
+
+    func buildPruneRequest() throws -> BuildKitCachePruneRequest {
+        let rawFilters = queryValue(named: "filters")
+        let filters: [String: [String]]
+        if let rawFilters, !rawFilters.isEmpty {
+            guard let data = rawFilters.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) else {
+                throw DockerBuildAPIError.invalidBuildPruneRequest
+            }
+            filters = decoded
+        } else {
+            filters = [:]
+        }
+        do {
+            return try BuildKitCachePruneRequest(
+                all: boolQueryValue(named: "all"),
+                keepStorageBytes: try byteQueryValue(named: "keep-storage"),
+                reservedSpaceBytes: try byteQueryValue(named: "reserved-space"),
+                maxUsedSpaceBytes: try byteQueryValue(named: "max-used-space"),
+                minFreeSpaceBytes: try byteQueryValue(named: "min-free-space"),
+                filters: filters
+            )
+        } catch {
+            throw DockerBuildAPIError.invalidBuildPruneRequest
+        }
+    }
+
+    private func byteQueryValue(named name: String) throws -> Int64? {
+        guard let rawValue = queryValue(named: name), !rawValue.isEmpty else {
+            return nil
+        }
+        if let bytes = Int64(rawValue) {
+            return bytes
+        }
+        let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let suffixes: [(String, Double)] = [
+            ("tib", 1_099_511_627_776), ("gib", 1_073_741_824),
+            ("mib", 1_048_576), ("kib", 1_024),
+            ("tb", 1_000_000_000_000), ("gb", 1_000_000_000),
+            ("mb", 1_000_000), ("kb", 1_000),
+            ("t", 1_000_000_000_000), ("g", 1_000_000_000),
+            ("m", 1_000_000), ("k", 1_000)
+        ]
+        for (suffix, multiplier) in suffixes where normalized.hasSuffix(suffix) {
+            let number = String(normalized.dropLast(suffix.count))
+            guard let value = Double(number), value >= 0,
+                  value * multiplier <= Double(Int64.max) else {
+                throw DockerBuildAPIError.invalidBuildPruneRequest
+            }
+            return Int64(value * multiplier)
+        }
+        throw DockerBuildAPIError.invalidBuildPruneRequest
     }
 
     func terminalSize() throws -> RuntimeTerminalSize {
@@ -1957,6 +2043,8 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         default:
             return .json(status: 500, value: DockerError("BuildKit build failed"))
         }
+    case BuildKitGuestRuntimeError.invalidCacheFilter(let message):
+        return .json(status: 400, value: DockerError(message))
     case EngineImageStoreError.invalidArchiveURL, EngineImageStoreError.archiveContainsNoImage:
         return .json(status: 500, value: DockerError("BuildKit produced an invalid OCI image archive"))
     case EngineImageStoreError.archiveContainsRejectedPaths:

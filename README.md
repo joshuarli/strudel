@@ -91,15 +91,28 @@ BuildKit is deliberately not reimplemented in Swift. The build path is:
 2. That runtime pulls the official rootless BuildKit image into its own
    Containerization guest and starts `buildkitd` through `rootlesskit`.
 3. A host Unix socket relay forwards Buildx traffic to the guest socket.
-4. BuildKit executes Dockerfile/LLB work, using a persistent workspace and
-   cache under the configured state root.
-5. The resulting OCI or Docker archive is imported into the same native image
-   store used by application containers.
+4. BuildKit executes Dockerfile/LLB work. The workspace is a small virtiofs
+   share, while the hot BuildKit state is a persistent journaled ext4
+   virtio-block disk under the configured state root.
+5. The resulting OCI archive is imported into the same native image store used
+   by application containers.
 
-The BuildKit guest uses entitlement-free VZNAT networking, the native
-snapshotter, and no process sandbox. These choices are specific to a rootless
-BuildKit guest nested inside a Containerization VM; they are not requirements
-for ordinary application containers.
+The BuildKit guest uses entitlement-free VZNAT networking, rootless overlayfs
+on the Linux block-backed cache, and no process sandbox. The cache disk uses
+VZ `fsync` synchronization: BuildKit's bbolt transaction flushes remain
+durable across guest recreation without synchronizing every write as VZ's
+`full` mode would. These choices are specific to a rootless BuildKit guest
+nested inside a Containerization VM; they are not requirements for ordinary
+application containers.
+
+BuildKit cache mounts (`RUN --mount=type=cache`), cache
+imports/exports (`cachefrom`/`cacheto` on the Docker build
+API), `docker buildx du`, and Docker build-cache pruning are
+supported. `BuildKitCacheRecord` and
+`BuildKitCachePruneRequest` keep cache metadata separate from the
+application image store. `docker buildx du` talks directly to the
+remote BuildKit socket; the Engine's `POST /build/prune` path is the
+Docker API equivalent.
 
 The Engine also has a typed `/build` integration that can send a build request
 through the active BuildKit manager. The live Compose path currently uses
@@ -135,6 +148,8 @@ Strudel through `/images/load`.
 - `Strudel.entitlements` — the macOS virtualization entitlement used when the
   binary is signed for VM execution.
 - `Makefile` — release build/sign/serve/test recipes and Docker/Buildx setup.
+- `Benchmarks/` — live Compose/build fixtures and checked-in performance
+  baselines.
 
 ### Tests
 
@@ -145,7 +160,7 @@ socket framing, path safety, network allocation, and cleanup behavior.
 
 ### Coverage and performance boundaries
 
-The current suite has 84 fast tests. It is strong at contract and failure
+The current suite has 90 fast tests. It is strong at contract and failure
 coverage, but it is not yet a complete Docker compatibility matrix:
 
 | Area | Automated coverage today | Remaining practical gap |
@@ -153,7 +168,7 @@ coverage, but it is not yet a complete Docker compatibility matrix:
 | Docker API/model | Typed requests/responses, versioning, routing, errors, labels, network settings, resource/isolation decoding, update semantics, log query parsing, log frames | More endpoint combinations and client-version matrix |
 | Engine lifecycle | Container state transitions, recovery, selector resolution, fake-runtime I/O delegation, restart policy retry limits, restarting inspection state | More concurrent clients and crash/recovery event scenarios |
 | State/network/volumes | Atomic recovery, path safety, IPv4/IPAM ranges and reservations, aliases, local volumes, bind mounts, tmpfs options | Long-running and contention tests |
-| Images/build | Docker archive import, gzip layers, image-reference/auth validation, BuildKit validation/manager lifecycle | Real registry pulls and BuildKit execution are live checks |
+| Images/build | Docker archive import, gzip layers, image-reference/auth validation, BuildKit validation/manager lifecycle, cache metadata/prune contracts | Real registry pulls, cache-mount execution, and restart persistence are live checks |
 | Runtime | Protocol-level fake-runtime tests | Kernel-backed Apple Containerization runs are live checks |
 | Compose | Compose labels/network-settings contracts and a live smoke fixture | No automated Compose version/feature matrix in `swift test` |
 | Logs | Snapshot/stream delegation, stdout/stderr selection, tail, timestamps, since/until, follow backlog filtering, `json-file`/`none`, and Docker multiplex framing | More client-specific framing and log rotation cases |
@@ -168,6 +183,8 @@ Start Strudel first with `make serve`, then run:
 
 ```bash
 make benchmark                         # lifecycle plus Compose build path
+WARM_PULL_ITERATIONS=10 make benchmark # cached pull/manifest overhead
+CACHE_BUILD_ITERATIONS=10 make benchmark # cache-mount and BuildKit overhead
 ITERATIONS=10 make benchmark BENCHMARK_COMPOSE=0
 make benchmark-native                  # direct Containerization baseline
 make profile                           # Time Profiler trace + API benchmark
@@ -175,16 +192,20 @@ make profile PROFILE_TEMPLATE=Allocations PROFILE_SECONDS=30
 ```
 
 `make benchmark` uses `/usr/bin/time -l` and reports wall time and peak
-resident memory for an image pull, Docker API version, volume creation,
-container preparation/start/inspect/stats/exec/logs/stop/remove, and a small
-real Compose `up --build`, `ps`, `exec`, `logs`, and `down -v` flow. The
-fixture exercises memory, CPU, read-only rootfs, tmpfs, named-volume writes,
-and logs. Set `COMPOSE_SCALE=10` or `COMPOSE_SCALE=50` when measuring service
-fan-out. The default pull target
-is `alpine:3.20`; set `BENCHMARK_PULL=0` to isolate orchestration from registry
-and image-store work. `make benchmark-native` times the direct
-Containerization spike as a baseline, though it is not perfectly apples to
-apples because the spike includes its own image-store lookup/pull path.
+resident memory for a cold image pull followed by fully cached/warm pull
+rounds, Docker API version, volume creation, container
+preparation/start/inspect/stats/exec/logs/stop/remove, and a small real
+Compose `up --build`, warm Compose build, `ps`, `exec`, `logs`, and `down -v`
+flow. It also runs a BuildKit cache-mount Dockerfile repeatedly and records
+BuildKit cache disk usage. The fixtures exercise memory, CPU, read-only
+rootfs, tmpfs, named-volume writes, logs, and `RUN --mount=type=cache`.
+Set `COMPOSE_SCALE=10` or `COMPOSE_SCALE=50` when measuring service fan-out.
+The default pull target is `alpine:3.20`; set `BENCHMARK_PULL=0` to isolate
+orchestration from registry and image-store work, or set
+`WARM_PULL_ITERATIONS=0`, `WARM_BUILD_ENABLED=0`, and
+`CACHE_BUILD_ENABLED=0` for a narrower run. `make benchmark-native` times the
+direct Containerization spike as a baseline, though it is not perfectly apples
+to apples because the spike includes its own image-store lookup/pull path.
 
 `Benchmarks/baseline.md` and `Benchmarks/baseline.csv` record the checked-in reference run, including the
 host/tool versions, measured operations, and the distinction between CLI
@@ -214,7 +235,7 @@ The daemon accepts `--state-dir PATH`. The important state boundaries are:
 state-root/
   state/       Engine records: containers, networks, volumes, execs, images
   volumes/     local named-volume data and catalog
-  buildkit/    BuildKit configuration, workspace, cache, and public.sock
+  buildkit/    BuildKit configuration, workspace share, cache.ext4, and public.sock
   ...          Containerization's native image/container data
 ```
 
@@ -299,8 +320,9 @@ The current project targets this usable slice:
 - Local named volumes, safe bind mounts, logical bridge-style IPv4 networks,
   aliases, network inspection, and loopback TCP publication.
 - A dedicated rootless ARM64 BuildKit guest with a remote Buildx endpoint,
-  persistent build workspace/cache, Dockerfile builds, build arguments,
-  targets, no-cache builds, and image import.
+  persistent build workspace/cache, journaled ext4 block-backed cache mounts,
+  Dockerfile builds, build arguments, targets, no-cache builds, cache
+  imports/exports, cache inspection/pruning, and image import.
 - Basic Docker Compose lifecycle: project labels, build, image load, network
   creation, named volumes, container start, logs, exec, inspect, `ps`, and
   `down`. This slice has been tested against Docker Compose v5.1.2 using the
@@ -329,9 +351,9 @@ These boundaries are part of the current contract, not hidden fallbacks:
   archive media types are rejected explicitly.
 - Registry-authenticated Engine image-create flows (anonymous pulls work;
   credentials are not forwarded yet), remote-URL image sources,
-  unsupported image filters/delete options, shared-size image reporting, and
-  `/build/prune`. The BuildKit cache is owned by its guest and is not silently
-  discarded by the Engine.
+  unsupported image filters/delete options, and shared-size image reporting.
+  BuildKit cache ownership remains inside the BuildKit guest; the Engine does
+  not duplicate it into the application image store.
 - Docker memory swap/reservation, CPU period/quota/shares/cpuset, pids,
   blkio, realtime, swappiness, OOM controls, and post-create VM resource
   resizing. Apple Container exposes VM resources rather than Linux cgroup
