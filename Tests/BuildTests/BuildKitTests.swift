@@ -1,0 +1,249 @@
+import Build
+import EngineModel
+import Foundation
+import Testing
+
+@Test
+func buildKitSocketPathAndRemoteURIAreValidatedAsUnixEndpoints() throws {
+    let socket = try BuildKitSocketPath(path: "/tmp/strudel-buildkit.sock")
+    let endpoint = BuildKitRemoteEndpoint(unixSocket: socket)
+
+    #expect(endpoint.uri == "unix:///tmp/strudel-buildkit.sock")
+    #expect(try BuildKitRemoteEndpoint(uri: endpoint.uri) == endpoint)
+
+    #expect(throws: BuildKitPathError.notAbsolute) {
+        _ = try BuildKitSocketPath(path: "relative/buildkit.sock")
+    }
+    #expect(throws: BuildKitPathError.nonCanonical) {
+        _ = try BuildKitSocketPath(path: "/tmp/../buildkit.sock")
+    }
+    #expect(throws: BuildKitPathError.exceedsUnixSocketLimit(BuildKitSocketPath.maximumUTF8Length)) {
+        _ = try BuildKitSocketPath(
+            path: "/" + String(repeating: "s", count: BuildKitSocketPath.maximumUTF8Length)
+        )
+    }
+    #expect(throws: BuildKitEndpointError.unsupportedScheme) {
+        _ = try BuildKitRemoteEndpoint(uri: "tcp://127.0.0.1:1234")
+    }
+}
+
+@Test
+func buildKitConfigurationRejectsInvalidIdentifiersAndPreservesTypedPaths() throws {
+    #expect(throws: BuildKitVMIdentifierError.empty) {
+        _ = try BuildKitVMIdentifier("")
+    }
+    #expect(throws: BuildKitVMIdentifierError.invalid) {
+        _ = try BuildKitVMIdentifier("buildkit/guest")
+    }
+    #expect(throws: BuildKitVMIdentifierError.invalid) {
+        _ = try BuildKitVMIdentifier("-buildkit")
+    }
+
+    let configuration = try makeConfiguration()
+    #expect(configuration.architecture == .arm64)
+    #expect(configuration.publicEndpoint == .unixSocket(configuration.publicSocket))
+    #expect(configuration.stateDirectory.path == "/tmp/strudel-buildkit-state")
+}
+
+@Test
+func buildKitVMAllowsOnlyExplicitLifecycleTransitions() throws {
+    let configuration = try makeConfiguration()
+    var vm = try BuildKitVM(configuration: configuration)
+
+    try vm.transition(to: .starting)
+    try vm.transition(to: .running(configuration.publicEndpoint))
+    #expect(vm.state == .running(configuration.publicEndpoint))
+
+    #expect(throws: BuildKitStateTransitionError.invalidTransition(
+        from: .running(configuration.publicEndpoint),
+        to: .stopped
+    )) {
+        try vm.transition(to: .stopped)
+    }
+
+    try vm.transition(to: .stopping)
+    try vm.transition(to: .stopped)
+    #expect(vm.state == .stopped)
+}
+
+@Test
+func unavailableBuildKitRuntimeFailsPreciselyAndNeverReportsRunning() async throws {
+    let configuration = try makeConfiguration()
+    let manager = try BuildKitManager(configuration: configuration)
+
+    await #expect(throws: BuildKitError.runtimeUnavailable(
+        .start,
+        reason: .linuxBuildKitGuestNotProvisioned
+    )) {
+        try await manager.start()
+    }
+
+    #expect(await manager.lifecycleState() == .failed(.runtimeUnavailable(.linuxBuildKitGuestNotProvisioned)))
+    await #expect(throws: BuildKitError.invalidOperation(
+        .connect,
+        state: .failed(.runtimeUnavailable(.linuxBuildKitGuestNotProvisioned))
+    )) {
+        try await manager.remoteEndpoint()
+    }
+}
+
+@Test
+func buildKitManagerStartsAndStopsGuestAndBridgeAsOneLifecycle() async throws {
+    let configuration = try makeConfiguration()
+    let guestEndpoint = BuildKitRemoteEndpoint(
+        unixSocket: try BuildKitSocketPath(path: "/tmp/strudel-buildkit-guest.sock")
+    )
+    let guest = BuildKitGuest(identifier: configuration.identifier, endpoint: guestEndpoint)
+    let runtime = RecordingGuestRuntime(guest: guest)
+    let bridge = RecordingTransportBridge(
+        handle: BuildKitTransportBridgeHandle(
+            listeningAt: configuration.publicEndpoint,
+            upstream: guestEndpoint
+        )
+    )
+    let manager = try BuildKitManager(
+        configuration: configuration,
+        runtime: runtime,
+        bridge: bridge
+    )
+
+    try await manager.start()
+    #expect(await manager.lifecycleState() == .running(configuration.publicEndpoint))
+    #expect(try await manager.remoteEndpoint() == configuration.publicEndpoint)
+    #expect(await runtime.startCount == 1)
+    #expect(await bridge.startCount == 1)
+    #expect(await bridge.lastListeningEndpoint == configuration.publicEndpoint)
+    #expect(await bridge.lastUpstreamEndpoint == guestEndpoint)
+
+    try await manager.stop()
+    #expect(await manager.lifecycleState() == .stopped)
+    #expect(await runtime.stopCount == 1)
+    #expect(await bridge.stopCount == 1)
+}
+
+@Test
+func buildKitBridgeFailureCleansUpGuestAndLeavesFailedState() async throws {
+    let configuration = try makeConfiguration()
+    let guest = BuildKitGuest(
+        identifier: configuration.identifier,
+        endpoint: .unixSocket(try BuildKitSocketPath(path: "/tmp/strudel-buildkit-guest.sock"))
+    )
+    let runtime = RecordingGuestRuntime(guest: guest)
+    let bridge = FailingTransportBridge()
+    let manager = try BuildKitManager(
+        configuration: configuration,
+        runtime: runtime,
+        bridge: bridge
+    )
+
+    await #expect(throws: BuildKitError.transportUnavailable(.forwardingBridgeNotProvisioned)) {
+        try await manager.start()
+    }
+    #expect(await manager.lifecycleState() == .failed(.transportUnavailable(.forwardingBridgeNotProvisioned)))
+    #expect(await runtime.startCount == 1)
+    #expect(await runtime.stopCount == 1)
+}
+
+@Test
+func buildRequestIsTypedAndRunningManagerRefusesUnintegratedBuildExecution() async throws {
+    let configuration = try makeConfiguration()
+    let guestEndpoint = BuildKitRemoteEndpoint(
+        unixSocket: try BuildKitSocketPath(path: "/tmp/strudel-buildkit-guest.sock")
+    )
+    let guest = BuildKitGuest(identifier: configuration.identifier, endpoint: guestEndpoint)
+    let manager = try BuildKitManager(
+        configuration: configuration,
+        runtime: RecordingGuestRuntime(guest: guest),
+        bridge: RecordingTransportBridge(
+            handle: BuildKitTransportBridgeHandle(
+                listeningAt: configuration.publicEndpoint,
+                upstream: guestEndpoint
+            )
+        )
+    )
+    try await manager.start()
+
+    let context = FileManager.default.temporaryDirectory
+        .appendingPathComponent("strudel-buildkit-context-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: context, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: context) }
+
+    let request = try BuildKitBuildRequest(
+        contextDirectory: context,
+        image: ImageReference("example/buildkit-test:latest")
+    )
+    await #expect(throws: BuildKitError.buildUnavailable(.engineBuildIntegrationPending)) {
+        try await manager.build(request)
+    }
+}
+
+private func makeConfiguration() throws -> BuildKitConfiguration {
+    BuildKitConfiguration(
+        identifier: try BuildKitVMIdentifier("strudel-buildkit"),
+        publicSocket: try BuildKitSocketPath(path: "/tmp/strudel-buildkit.sock"),
+        stateDirectory: try BuildKitStateDirectory(path: "/tmp/strudel-buildkit-state")
+    )
+}
+
+private actor RecordingGuestRuntime: BuildKitGuestRuntime {
+    let guest: BuildKitGuest
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+
+    init(guest: BuildKitGuest) {
+        self.guest = guest
+    }
+
+    func start(configuration: BuildKitConfiguration) async throws -> BuildKitGuest {
+        #expect(configuration.identifier == guest.identifier)
+        startCount += 1
+        return guest
+    }
+
+    func stop(_ guest: BuildKitGuest) async throws {
+        #expect(guest == self.guest)
+        stopCount += 1
+    }
+}
+
+private actor RecordingTransportBridge: BuildKitTransportBridge {
+    let handle: BuildKitTransportBridgeHandle
+    private(set) var startCount = 0
+    private(set) var stopCount = 0
+    private(set) var lastListeningEndpoint: BuildKitRemoteEndpoint?
+    private(set) var lastUpstreamEndpoint: BuildKitRemoteEndpoint?
+
+    init(handle: BuildKitTransportBridgeHandle) {
+        self.handle = handle
+    }
+
+    func startForwarding(
+        from listeningEndpoint: BuildKitRemoteEndpoint,
+        to upstreamEndpoint: BuildKitRemoteEndpoint
+    ) async throws -> BuildKitTransportBridgeHandle {
+        startCount += 1
+        lastListeningEndpoint = listeningEndpoint
+        lastUpstreamEndpoint = upstreamEndpoint
+        return handle
+    }
+
+    func stopForwarding(_ handle: BuildKitTransportBridgeHandle) async throws {
+        #expect(handle == self.handle)
+        stopCount += 1
+    }
+}
+
+private struct FailingTransportBridge: BuildKitTransportBridge {
+    func startForwarding(
+        from listeningEndpoint: BuildKitRemoteEndpoint,
+        to upstreamEndpoint: BuildKitRemoteEndpoint
+    ) async throws -> BuildKitTransportBridgeHandle {
+        _ = listeningEndpoint
+        _ = upstreamEndpoint
+        throw BuildKitError.transportUnavailable(.forwardingBridgeNotProvisioned)
+    }
+
+    func stopForwarding(_ handle: BuildKitTransportBridgeHandle) async throws {
+        _ = handle
+    }
+}

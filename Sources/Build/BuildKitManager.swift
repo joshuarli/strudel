@@ -1,16 +1,183 @@
 import EngineModel
 import Foundation
 
+/// Owns the specialized BuildKit guest and its host-side remote endpoint.
+///
+/// The manager deliberately has no Dockerfile parser, solver, or image-store
+/// implementation. M7's responsibility is to make the guest/transport
+/// lifecycle a typed boundary so those later Engine API integrations can use a
+/// real BuildKit endpoint and cannot accidentally report a successful build
+/// while the guest is unavailable.
 public actor BuildKitManager {
-    public init() {}
+    private let configuration: BuildKitConfiguration
+    private let runtime: any BuildKitGuestRuntime
+    private let bridge: any BuildKitTransportBridge
+    private var vm: BuildKitVM
+    private var guest: BuildKitGuest?
+    private var bridgeHandle: BuildKitTransportBridgeHandle?
 
-    public func build(context: URL, tag: ImageReference) async throws {
-        _ = context
-        _ = tag
-        throw BuildError.notImplemented
+    public init(
+        configuration: BuildKitConfiguration,
+        runtime: any BuildKitGuestRuntime = UnavailableBuildKitGuestRuntime(),
+        bridge: any BuildKitTransportBridge = UnavailableBuildKitTransportBridge()
+    ) throws {
+        self.configuration = configuration
+        self.runtime = runtime
+        self.bridge = bridge
+        self.vm = try BuildKitVM(configuration: configuration)
     }
-}
 
-public enum BuildError: Error, Equatable, Sendable {
-    case notImplemented
+    public func lifecycleState() -> BuildKitVMState {
+        vm.state
+    }
+
+    /// The endpoint is advertised only after both the guest and forwarding
+    /// listener are ready. Callers therefore cannot hand Buildx a socket that
+    /// the manager has not successfully established.
+    public func remoteEndpoint() throws -> BuildKitRemoteEndpoint {
+        guard case .running(let endpoint) = vm.state else {
+            throw BuildKitError.invalidOperation(.connect, state: vm.state)
+        }
+        return endpoint
+    }
+
+    public func start() async throws {
+        guard vm.state == .stopped || (isFailed(vm.state) && guest == nil && bridgeHandle == nil) else {
+            throw BuildKitError.invalidOperation(.start, state: vm.state)
+        }
+
+        try vm.transition(to: .starting)
+
+        var startedGuest: BuildKitGuest?
+        var startedBridge: BuildKitTransportBridgeHandle?
+        do {
+            let newGuest = try await runtime.start(configuration: configuration)
+            startedGuest = newGuest
+            guard newGuest.identifier == configuration.identifier else {
+                throw BuildKitError.runtimeReturnedUnexpectedGuest(
+                    expected: configuration.identifier,
+                    actual: newGuest.identifier
+                )
+            }
+
+            let newBridge = try await bridge.startForwarding(
+                from: configuration.publicEndpoint,
+                to: newGuest.endpoint
+            )
+            startedBridge = newBridge
+            guard newBridge.listeningAt == configuration.publicEndpoint,
+                  newBridge.upstream == newGuest.endpoint else {
+                throw BuildKitError.bridgeReturnedUnexpectedEndpoints
+            }
+
+            guest = newGuest
+            bridgeHandle = newBridge
+            try vm.transition(to: .running(configuration.publicEndpoint))
+        } catch {
+            if let bridgeHandleToStop = startedBridge {
+                do {
+                    try await bridge.stopForwarding(bridgeHandleToStop)
+                    startedBridge = nil
+                } catch {
+                    // Retain the handle below so a later stop can retry the
+                    // bridge cleanup instead of claiming a stopped guest.
+                }
+            }
+            if let guestToStop = startedGuest {
+                do {
+                    try await runtime.stop(guestToStop)
+                    startedGuest = nil
+                } catch {
+                    // Retain the guest below for the same retry guarantee.
+                }
+            }
+            guest = startedGuest
+            bridgeHandle = startedBridge
+            try markFailed(after: error)
+            throw error
+        }
+    }
+
+    public func stop() async throws {
+        if isFailed(vm.state) && guest == nil && bridgeHandle == nil {
+            try vm.transition(to: .stopped)
+            return
+        }
+        guard isRunning(vm.state) || isFailed(vm.state) else {
+            throw BuildKitError.invalidOperation(.stop, state: vm.state)
+        }
+
+        if vm.state != .stopping {
+            try vm.transition(to: .stopping)
+        }
+
+        var firstFailure: Error?
+        if let bridgeHandle {
+            do {
+                try await bridge.stopForwarding(bridgeHandle)
+                self.bridgeHandle = nil
+            } catch {
+                firstFailure = error
+            }
+        }
+        if let guest {
+            do {
+                try await runtime.stop(guest)
+                self.guest = nil
+            } catch {
+                if firstFailure == nil {
+                    firstFailure = error
+                }
+            }
+        }
+
+        if let firstFailure {
+            try markFailed(after: firstFailure)
+            throw firstFailure
+        }
+        try vm.transition(to: .stopped)
+    }
+
+    /// M7 establishes the typed request and transport prerequisites. Actual
+    /// Engine API-to-BuildKit request forwarding and image loading are a later
+    /// contract, so this method always reports that capability explicitly.
+    public func build(context: URL, tag: ImageReference) async throws {
+        let request = try BuildKitBuildRequest(contextDirectory: context, image: tag)
+        try await build(request)
+    }
+
+    public func build(_ request: BuildKitBuildRequest) async throws {
+        guard case .running = vm.state else {
+            throw BuildKitError.invalidOperation(.build, state: vm.state)
+        }
+        try request.validateContextExists()
+        throw BuildKitError.buildUnavailable(.engineBuildIntegrationPending)
+    }
+
+    private func markFailed(after error: Error) throws {
+        let failure: BuildKitVMFailure
+        switch error {
+        case BuildKitError.runtimeUnavailable(_, let reason):
+            failure = .runtimeUnavailable(reason)
+        case BuildKitError.transportUnavailable(let reason):
+            failure = .transportUnavailable(reason)
+        default:
+            failure = .runtimeFailure
+        }
+        try vm.transition(to: .failed(failure))
+    }
+
+    private func isFailed(_ state: BuildKitVMState) -> Bool {
+        if case .failed = state {
+            return true
+        }
+        return false
+    }
+
+    private func isRunning(_ state: BuildKitVMState) -> Bool {
+        if case .running = state {
+            return true
+        }
+        return false
+    }
 }

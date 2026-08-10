@@ -146,5 +146,11 @@ let package = Package(
             path: "Tests/EngineTests",
             swiftSettings: swift6Settings
         ),
+        .testTarget(
+            name: "BuildTests",
+            dependencies: ["Build", "EngineModel"],
+            path: "Tests/BuildTests",
+            swiftSettings: swift6Settings
+        ),
     ]
 )
