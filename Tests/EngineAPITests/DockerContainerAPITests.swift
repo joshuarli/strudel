@@ -79,3 +79,51 @@ func dockerContainerCreateDecodesComposeEnvironmentMountNetworkAndHealthContract
     #expect(request.healthcheck?.command == ["/bin/sh", "-c", "pg_isready"])
     #expect(request.healthcheck?.retries == 4)
 }
+
+@Test
+func dockerContainerStatsUsesDockerWireFieldNames() throws {
+    let stats = DockerContainerStats(
+        read: "2026-08-09T20:00:00Z",
+        preread: "2026-08-09T19:59:00Z",
+        pidsStats: DockerPidsStats(current: 2, limit: 128),
+        blockIOStats: DockerBlockIOStats(readBytes: 10, writeBytes: 20, readOperations: 1, writeOperations: 2),
+        cpuStats: DockerCPUStats(
+            usage: DockerCPUUsage(totalUsage: 3, userUsage: 2, systemUsage: 1),
+            systemCPUUsage: 4,
+            onlineCPUs: 1,
+            throttling: DockerCPUThrottling(periods: 5, throttledPeriods: 6, throttledTime: 7)
+        ),
+        preCPUStats: DockerCPUStats(
+            usage: DockerCPUUsage(totalUsage: 1, userUsage: 1, systemUsage: 0),
+            systemCPUUsage: 2,
+            onlineCPUs: 1,
+            throttling: DockerCPUThrottling(periods: 3, throttledPeriods: 0, throttledTime: 0)
+        ),
+        memoryStats: DockerMemoryStats(
+            usage: 8,
+            maxUsage: 9,
+            limit: 10,
+            stats: DockerMemoryCounters(cache: 1)
+        ),
+        networks: [
+            "eth0": DockerNetworkStats(
+                receivedBytes: 1,
+                receivedPackets: 2,
+                receivedErrors: 3,
+                transmittedBytes: 4,
+                transmittedPackets: 5,
+                transmittedErrors: 6
+            )
+        ]
+    )
+
+    let object = try #require(
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(stats)) as? [String: Any]
+    )
+    #expect(object["precpu_stats"] != nil)
+    #expect(object["pids_stats"] != nil)
+    #expect(object["blkio_stats"] != nil)
+    #expect(object["cpu_stats"] != nil)
+    #expect(object["memory_stats"] != nil)
+    #expect(object["networks"] != nil)
+}
