@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import StrudelSystem
 
 /// The guest endpoint is kept distinct from the host-facing socket. A VM
 /// adapter may expose the guest's BuildKit socket through a different native
@@ -14,7 +16,7 @@ public struct BuildKitGuest: Equatable, Sendable {
     }
 }
 
-public struct BuildKitTransportBridgeHandle: Equatable, Sendable {
+public struct BuildKitTransportBridgeHandle: Hashable, Sendable {
     public let listeningAt: BuildKitRemoteEndpoint
     public let upstream: BuildKitRemoteEndpoint
 
@@ -39,6 +41,113 @@ public protocol BuildKitTransportBridge: Sendable {
     ) async throws -> BuildKitTransportBridgeHandle
 
     func stopForwarding(_ handle: BuildKitTransportBridgeHandle) async throws
+}
+
+/// A byte-preserving Unix-domain proxy for BuildKit's remote gRPC endpoint.
+/// It never parses HTTP/2 or gRPC frames: each accepted stream is relayed in
+/// both directions until either peer closes. The guest-side endpoint is still
+/// supplied by the guest runtime; this adapter only owns the host listener.
+public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
+    private struct Listener: Sendable {
+        let descriptor: Int32
+        let task: Task<Void, Never>
+    }
+
+    private var listeners: [BuildKitTransportBridgeHandle: Listener] = [:]
+
+    public init() {}
+
+    public func startForwarding(
+        from listeningEndpoint: BuildKitRemoteEndpoint,
+        to upstreamEndpoint: BuildKitRemoteEndpoint
+    ) async throws -> BuildKitTransportBridgeHandle {
+        let listeningPath = listeningEndpoint.socketPath
+        let upstreamPath = upstreamEndpoint.socketPath
+        let handle = BuildKitTransportBridgeHandle(
+            listeningAt: listeningEndpoint,
+            upstream: upstreamEndpoint
+        )
+        guard listeners[handle] == nil else {
+            throw BuildKitTransportBridgeError.alreadyListening(listeningPath)
+        }
+        let descriptor = unsafe listeningPath.path.withCString { path in
+            unsafe strudel_unix_socket_listen(path, 0o600)
+        }
+        guard descriptor >= 0 else {
+            throw BuildKitTransportBridgeError.listenFailed(listeningPath)
+        }
+
+        let task = Task.detached(priority: .userInitiated) {
+            while !Task.isCancelled {
+                let client = unsafe strudel_unix_socket_accept(descriptor)
+                guard client >= 0 else { break }
+                Task.detached(priority: .userInitiated) {
+                    await Self.relay(client: client, upstreamPath: upstreamPath.path)
+                }
+            }
+        }
+        listeners[handle] = Listener(descriptor: descriptor, task: task)
+        return handle
+    }
+
+    public func stopForwarding(_ handle: BuildKitTransportBridgeHandle) async throws {
+        guard let listener = listeners.removeValue(forKey: handle) else {
+            throw BuildKitTransportBridgeError.notListening(handle.listeningAt.socketPath)
+        }
+        listener.task.cancel()
+        _ = unsafe strudel_socket_close(listener.descriptor)
+        try? FileManager.default.removeItem(at: handle.listeningAt.socketPath.url)
+    }
+
+    private static func relay(client: Int32, upstreamPath: String) async {
+        let upstream = unsafe upstreamPath.withCString { path in
+            unsafe strudel_unix_socket_connect(path)
+        }
+        guard upstream >= 0 else {
+            _ = unsafe strudel_socket_close(client)
+            return
+        }
+
+        let clientToUpstream = Task.detached {
+            Self.copy(from: client, to: upstream)
+        }
+        let upstreamToClient = Task.detached {
+            Self.copy(from: upstream, to: client)
+        }
+        _ = await clientToUpstream.value
+        _ = await upstreamToClient.value
+        _ = unsafe strudel_socket_close(client)
+        _ = unsafe strudel_socket_close(upstream)
+    }
+
+    private static func copy(from source: Int32, to destination: Int32) {
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = unsafe buffer.withUnsafeMutableBytes { bytes in
+                unsafe strudel_socket_read(source, bytes.baseAddress, bytes.count)
+            }
+            guard count > 0 else { break }
+            var offset = 0
+            while offset < count {
+                let written = unsafe buffer.withUnsafeBytes { bytes in
+                    unsafe strudel_socket_write(
+                        destination,
+                        bytes.baseAddress?.advanced(by: offset),
+                        count - offset
+                    )
+                }
+                guard written > 0 else { return }
+                offset += Int(written)
+            }
+        }
+        _ = unsafe strudel_socket_shutdown(destination, SHUT_WR)
+    }
+}
+
+public enum BuildKitTransportBridgeError: Error, Equatable, Sendable {
+    case listenFailed(BuildKitSocketPath)
+    case alreadyListening(BuildKitSocketPath)
+    case notListening(BuildKitSocketPath)
 }
 
 /// Guest lifecycle is separate from transport lifecycle. A real adapter will

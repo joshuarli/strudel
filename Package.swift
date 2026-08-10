@@ -95,7 +95,7 @@ let package = Package(
         ),
         .target(
             name: "Build",
-            dependencies: ["EngineModel"],
+            dependencies: ["EngineModel", "StrudelSystem"],
             path: "Sources/Build",
             swiftSettings: swift6Settings + releaseSettings
         ),
@@ -154,7 +154,7 @@ let package = Package(
         ),
         .testTarget(
             name: "BuildTests",
-            dependencies: ["Build", "EngineModel"],
+            dependencies: ["Build", "EngineModel", "StrudelSystem"],
             path: "Tests/BuildTests",
             swiftSettings: swift6Settings
         ),

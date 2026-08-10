@@ -145,6 +145,31 @@ func buildKitBridgeFailureCleansUpGuestAndLeavesFailedState() async throws {
 }
 
 @Test
+func unixBuildKitBridgeCreatesAndRemovesA0600HostSocket() async throws {
+    let root = URL(fileURLWithPath: "/tmp/strudel-buildkit-" + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let listening = try BuildKitSocketPath(
+        path: root.appendingPathComponent("public.sock").path
+    )
+    let upstream = try BuildKitSocketPath(
+        path: root.appendingPathComponent("guest.sock").path
+    )
+    let bridge = UnixSocketBuildKitTransportBridge()
+    let handle = try await bridge.startForwarding(
+        from: .unixSocket(listening),
+        to: .unixSocket(upstream)
+    )
+    #expect(FileManager.default.fileExists(atPath: listening.path))
+    let mode = try FileManager.default.attributesOfItem(atPath: listening.path)[.posixPermissions] as? NSNumber
+    #expect(mode?.intValue == 0o600)
+
+    try await bridge.stopForwarding(handle)
+    #expect(!FileManager.default.fileExists(atPath: listening.path))
+}
+
+@Test
 func buildRequestIsTypedAndRunningManagerRefusesUnintegratedBuildExecution() async throws {
     let configuration = try makeConfiguration()
     let guestEndpoint = BuildKitRemoteEndpoint(
