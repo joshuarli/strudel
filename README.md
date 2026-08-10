@@ -53,5 +53,17 @@ state directory. Docker `/build` extracts the request tar, forwards Dockerfile
 options and build arguments to BuildKit, then imports its OCI output into the
 same native image store used by `docker run`.
 
+For an explicit remote Buildx builder, use the socket shown by the configured
+state directory:
+
+```bash
+docker buildx create --name strudel --driver remote \
+  "unix:///absolute/path/to/strudel/buildkit/public.sock"
+docker buildx build --builder strudel --load -t example/app .
+```
+
+The Engine accepts the Docker save archive sent by Buildx `--load` on
+`/images/load` and converts it transactionally into the native OCI store.
+
 `/build/prune` remains unsupported; the persistent BuildKit cache is owned by
 the dedicated guest and is not silently discarded by the Engine.

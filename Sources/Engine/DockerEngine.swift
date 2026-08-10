@@ -224,6 +224,34 @@ public actor DockerEngine {
         }
     }
 
+    public func streamImageLoad(
+        archive: URL,
+        quiet: Bool,
+        connection: HTTPConnection
+    ) async throws -> HTTPResponse? {
+        let loaded = try await images.importDockerArchive(at: archive)
+        do {
+            try connection.write(
+                Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".utf8)
+            )
+            if !quiet {
+                for image in loaded {
+                    var body = try JSONEncoder().encode(
+                        DockerImageLoadProgress(stream: "Loaded image: " + image.reference.rawValue + "\n")
+                    )
+                    body.append(0x0a)
+                    try connection.write(Self.chunk(body))
+                }
+            }
+            try connection.write(Data("0\r\n\r\n".utf8))
+        } catch {
+            // The archive is parsed before the response is written. Once the
+            // streaming headers are out, a client disconnect is the only
+            // expected write failure and no second HTTP response is valid.
+        }
+        return nil
+    }
+
     public func listImages(_ request: DockerImageListRequest = DockerImageListRequest()) async throws -> [DockerImageSummary] {
         try request.validateForCurrentRuntime()
         return try await images.metadataList().map { metadata in
@@ -1400,14 +1428,36 @@ public enum DockerEngineRoutes {
                 return dockerResponse(for: error)
             }
         }
-        await router.register(method: .post, path: "/images/load") { request in
+        await router.registerStreaming(method: .post, path: "/images/load") { request, connection in
             do {
+                guard request.bodyFile != nil || !request.body.isEmpty else {
+                    throw DockerImageAPIError.invalidArchiveContentType
+                }
                 guard let rawMediaType = request.headers["content-type"] else {
                     throw DockerImageAPIError.invalidArchiveContentType
                 }
                 let archive = DockerImageArchiveFormat(mediaType: try DockerImageMediaType(rawMediaType.split(separator: ";", maxSplits: 1).first.map(String.init) ?? rawMediaType))
                 try DockerImageLoadRequest(archiveFormat: archive).validateForCurrentRuntime()
-                return .json(value: DockerError("image import is not available"))
+                let archiveURL: URL
+                var temporaryArchive: URL?
+                if let bodyFile = request.bodyFile {
+                    archiveURL = bodyFile
+                } else {
+                    archiveURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("strudel-image-load-" + UUID().uuidString + ".tar")
+                    try request.body.write(to: archiveURL, options: .atomic)
+                    temporaryArchive = archiveURL
+                }
+                defer {
+                    if let temporaryArchive {
+                        try? FileManager.default.removeItem(at: temporaryArchive)
+                    }
+                }
+                return try await engine.streamImageLoad(
+                    archive: archiveURL,
+                    quiet: request.boolQueryValue(named: "quiet"),
+                    connection: connection
+                )
             } catch {
                 return dockerResponse(for: error)
             }
@@ -1657,6 +1707,8 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 500, value: DockerError("BuildKit produced an invalid OCI image archive"))
     case EngineImageStoreError.archiveContainsRejectedPaths:
         return .json(status: 400, value: DockerError("BuildKit produced an unsafe OCI image archive"))
+    case EngineImageStoreError.archiveUnsupportedPlatform:
+        return .json(status: 400, value: DockerError("image archive is not linux/arm64"))
     case DockerEngineError.imageNotFound(let image):
         return .json(status: 404, value: DockerError("No such image: \(image.rawValue)"))
     case DockerEngineError.imageMetadataUnavailable(let image):

@@ -1,6 +1,7 @@
 import Containerization
 import ContainerizationArchive
 import ContainerizationError
+import ContainerizationOCI
 import EngineModel
 import Foundation
 
@@ -129,12 +130,151 @@ public actor EngineImageStore {
             architecture: .arm64
         )
     }
+
+    /// Converts Docker's `manifest.json` save format into an OCI Image Layout
+    /// before handing it to Containerization's transactional loader. The
+    /// conversion copies blobs through `ContentWriter`, so layer/config
+    /// digests are calculated from the exact archive bytes and large layers
+    /// never become a Swift `Data` value.
+    public func importDockerArchive(at archive: URL) async throws -> [ImageRecord] {
+        guard archive.isFileURL, archive.host == nil, archive.path.hasPrefix("/") else {
+            throw EngineImageStoreError.invalidArchiveURL
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strudel-docker-import-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let reader = try ArchiveReader(file: archive)
+        let rejected = try reader.extractContents(to: root)
+        guard rejected.isEmpty else {
+            throw EngineImageStoreError.archiveContainsRejectedPaths(rejected)
+        }
+
+        let manifestURL = try archiveMember("manifest.json", in: root)
+        let manifests = try JSONDecoder().decode([DockerSaveManifest].self, from: Data(contentsOf: manifestURL))
+        guard !manifests.isEmpty else {
+            throw EngineImageStoreError.archiveContainsNoImage
+        }
+
+        let layout = root.appendingPathComponent("oci", isDirectory: true)
+        let blobs = layout.appendingPathComponent("blobs/sha256", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        let writer = try ContentWriter(for: blobs)
+        var imageDescriptors: [Descriptor] = []
+
+        for saved in manifests {
+            let configURL = try archiveMember(saved.config, in: root)
+            let configData = try Data(contentsOf: configURL)
+            let imageConfig = try JSONDecoder().decode(ContainerizationOCI.Image.self, from: configData)
+            guard imageConfig.os == "linux", imageConfig.architecture == "arm64" else {
+                throw EngineImageStoreError.archiveUnsupportedPlatform(
+                    os: imageConfig.os,
+                    architecture: imageConfig.architecture
+                )
+            }
+
+            let configBlob = try writer.create(from: configURL)
+            let configDescriptor = ContainerizationOCI.Descriptor(
+                mediaType: MediaTypes.dockerImageConfig,
+                digest: configBlob.digest.digestString,
+                size: configBlob.size
+            )
+            var layerDescriptors: [ContainerizationOCI.Descriptor] = []
+            for layer in saved.layers {
+                let layerURL = try archiveMember(layer, in: root)
+                let blob = try writer.create(from: layerURL)
+                layerDescriptors.append(ContainerizationOCI.Descriptor(
+                    mediaType: MediaTypes.dockerImageLayer,
+                    digest: blob.digest.digestString,
+                    size: blob.size
+                ))
+            }
+
+            let manifest = ContainerizationOCI.Manifest(config: configDescriptor, layers: layerDescriptors)
+            let manifestBlob = try writer.create(from: manifest)
+            let platform = ContainerizationOCI.Platform(
+                arch: imageConfig.architecture,
+                os: imageConfig.os,
+                osFeatures: imageConfig.osFeatures,
+                variant: imageConfig.variant
+            )
+            let references = saved.repoTags.isEmpty
+                ? ["untagged@" + manifestBlob.digest.digestString]
+                : saved.repoTags.map { ImageReference($0).canonicalDockerReference().rawValue }
+            for reference in references {
+                imageDescriptors.append(
+                    ContainerizationOCI.Descriptor(
+                        mediaType: MediaTypes.imageManifest,
+                        digest: manifestBlob.digest.digestString,
+                        size: manifestBlob.size,
+                        annotations: [AnnotationKeys.containerizationImageName: reference],
+                        platform: platform
+                    )
+                )
+            }
+        }
+
+        let index = ContainerizationOCI.Index(manifests: imageDescriptors)
+        try JSONEncoder().encode(["imageLayoutVersion": "1.0.0"])
+            .write(to: layout.appendingPathComponent("oci-layout"), options: .atomic)
+        try JSONEncoder().encode(index)
+            .write(to: layout.appendingPathComponent("index.json"), options: .atomic)
+
+        let loaded = try await nativeStore.load(from: layout)
+        return loaded.map {
+            ImageRecord(
+                reference: ImageReference($0.reference),
+                digest: $0.digest,
+                architecture: .arm64
+            )
+        }
+    }
+
+    private func archiveMember(_ name: String, in root: URL) throws -> URL {
+        guard !name.isEmpty,
+              !name.contains("\0"),
+              !name.hasPrefix("/"),
+              name.split(separator: "/", omittingEmptySubsequences: false)
+                .allSatisfy({ $0 != "." && $0 != ".." && !$0.isEmpty }) else {
+            throw EngineImageStoreError.archiveContainsRejectedPaths([name])
+        }
+        let member = root.appendingPathComponent(name)
+        guard member.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/") else {
+            throw EngineImageStoreError.archiveContainsRejectedPaths([name])
+        }
+        let values = try member.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else {
+            throw EngineImageStoreError.archiveContainsRejectedPaths([name])
+        }
+        return member
+    }
+
+    private struct DockerSaveManifest: Decodable {
+        let config: String
+        let repoTags: [String]
+        let layers: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case config = "Config"
+            case repoTags = "RepoTags"
+            case layers = "Layers"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            config = try values.decode(String.self, forKey: .config)
+            repoTags = try values.decodeIfPresent([String].self, forKey: .repoTags) ?? []
+            layers = try values.decode([String].self, forKey: .layers)
+        }
+    }
 }
 
 public enum EngineImageStoreError: Error, Equatable, Sendable {
     case invalidArchiveURL
     case archiveContainsRejectedPaths([String])
     case archiveContainsNoImage
+    case archiveUnsupportedPlatform(os: String, architecture: String)
 }
 
 public struct EngineImageMetadata: Sendable, Equatable {

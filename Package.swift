@@ -66,6 +66,7 @@ let package = Package(
                 "EngineModel",
                 .product(name: "Containerization", package: "containerization"),
                 .product(name: "ContainerizationArchive", package: "containerization"),
+                .product(name: "ContainerizationOCI", package: "containerization"),
             ],
             path: "Sources/Images",
             swiftSettings: swift6Settings + releaseSettings
@@ -165,6 +166,7 @@ let package = Package(
                 "Images",
                 "Runtime",
                 .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationArchive", package: "containerization"),
             ],
             path: "Tests/EngineTests",
             swiftSettings: swift6Settings

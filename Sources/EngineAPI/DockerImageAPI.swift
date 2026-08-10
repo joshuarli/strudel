@@ -289,6 +289,8 @@ public enum DockerImageRuntimeOperation: String, Codable, Equatable, Sendable {
 
 public enum DockerImageUnsupportedReason: String, Codable, Equatable, Sendable {
     case archiveExportRequiresAdapter
+    /// Legacy decoding value; Docker save archive import is implemented by
+    /// `EngineImageStore.importDockerArchive`.
     case archiveImportRequiresAdapter
     case imageStoreTagAdapterMissing
     case imageInspectionAdapterMissing
@@ -679,7 +681,6 @@ public struct DockerImageLoadRequest: Codable, Equatable, Sendable {
 
     public func validateForCurrentRuntime() throws {
         try validate()
-        throw DockerImageAPIError.unsupportedOperation(.load, .archiveImportRequiresAdapter)
     }
 
     private enum CodingKeys: String, CodingKey {

@@ -55,7 +55,7 @@ func dockerImageCreateRejectsArchiveSourceAndUnsupportedPlatform() throws {
 }
 
 @Test
-func dockerImageArchiveRequestsRejectUnsupportedMediaAndUnwiredRuntimeOperations() throws {
+func dockerImageArchiveRequestsValidateSupportedLoadAndUnsupportedExport() throws {
     let reference = try DockerImageReference("alpine")
     let get = DockerImageGetRequest(references: [reference])
     #expect(throws: DockerImageAPIError.unsupportedOperation(.get, .archiveExportRequiresAdapter)) {
@@ -68,9 +68,7 @@ func dockerImageArchiveRequestsRejectUnsupportedMediaAndUnwiredRuntimeOperations
     }
 
     let load = DockerImageLoadRequest(archiveFormat: .dockerSaveTar)
-    #expect(throws: DockerImageAPIError.unsupportedOperation(.load, .archiveImportRequiresAdapter)) {
-        try load.validateForCurrentRuntime()
-    }
+    try load.validateForCurrentRuntime()
 }
 
 @Test
