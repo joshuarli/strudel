@@ -18,6 +18,9 @@ public actor DockerEngine {
     private let events: EngineEventBus
     private var publishedPortRequests: [ContainerID: [PublishedPort]] = [:]
     private var activePublishedPorts: [ContainerID: [PublishedPort]] = [:]
+    private var healthChecks: [ContainerID: DockerHealthcheck] = [:]
+    private var healthStates: [ContainerID: ContainerHealthState] = [:]
+    private var healthTasks: [ContainerID: Task<Void, Never>] = [:]
 
     public init(
         images: EngineImageStore,
@@ -211,8 +214,11 @@ public actor DockerEngine {
     }
 
     public func create(_ request: DockerContainerCreateRequest, requestedName: String?) async throws -> DockerContainerCreateResponse {
-        guard request.networkMode == nil || request.networkMode?.isEmpty == true || request.networkMode == "default" || request.networkMode == "none" else {
-            throw DockerEngineError.unsupportedNetworkMode(request.networkMode ?? "")
+        guard request.networkingConfig.count <= 1 else {
+            throw DockerEngineError.multipleNetworkAttachmentsUnsupported
+        }
+        if let mode = request.networkMode, mode == "host" {
+            throw DockerEngineError.unsupportedNetworkMode(mode)
         }
 
         // DO NOT REMOVE: this is the original native-vmnet gate. Uncomment it
@@ -238,11 +244,30 @@ public actor DockerEngine {
         let id = ContainerID(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
         let name = try ContainerName(requestedName ?? "strudel-\(id.rawValue.prefix(12))")
         let mounts = try await runtimeMounts(for: request, containerID: id)
-        let network = request.networkMode == "none" ? nil : try await networks.ensureDefaultNetwork()
+        let network: NetworkRecord?
+        if request.networkMode == "none" {
+            network = nil
+        } else if let mode = request.networkMode, !mode.isEmpty, mode != "default", mode != "bridge" {
+            network = try await networks.resolve(mode)
+        } else if let configuredName = request.networkingConfig.keys.first,
+                  let configuredNetwork = try? await networks.resolve(configuredName) {
+            network = configuredNetwork
+        } else {
+            network = try await networks.ensureDefaultNetwork()
+        }
         if let network {
+            let endpoint = request.networkingConfig[network.name.rawValue] ?? request.networkingConfig.values.first
+            let aliases = try endpoint?.aliases.map(NetworkName.init) ?? []
+            let requestedAddress: IPv4Address? = if let rawAddress = endpoint?.ipv4Address, !rawAddress.isEmpty {
+                try IPv4Address(rawAddress)
+            } else {
+                nil
+            }
             try await networks.attach(
                 containerID: id,
                 containerName: name,
+                aliases: aliases,
+                requestedAddress: requestedAddress,
                 to: network.id
             )
         }
@@ -281,6 +306,10 @@ public actor DockerEngine {
             throw error
         }
         await events.publish(EngineEvent(action: .create, containerID: id))
+        if let healthcheck = request.healthcheck, !healthcheck.isDisabled {
+            healthChecks[id] = healthcheck
+            healthStates[id] = ContainerHealthState(status: "starting")
+        }
         return DockerContainerCreateResponse(id: record.id.rawValue)
     }
 
@@ -293,6 +322,7 @@ public actor DockerEngine {
             _ = try? await containers.stop(selector)
             throw error
         }
+        beginHealthcheck(for: record.id)
         await events.publish(EngineEvent(action: .start, containerID: record.id))
     }
 
@@ -300,12 +330,16 @@ public actor DockerEngine {
         let selector = try await selector(for: identifier)
         let record = try await containers.stop(selector)
         await deactivatePublishedPorts(for: record.id)
+        healthTasks.removeValue(forKey: record.id)?.cancel()
+        healthStates[record.id] = ContainerHealthState(status: "none")
         await events.publish(EngineEvent(action: .stop, containerID: record.id))
     }
 
     public func restart(_ identifier: String) async throws {
         let selector = try await selector(for: identifier)
         let record = try await containers.restart(selector)
+        healthTasks.removeValue(forKey: record.id)?.cancel()
+        beginHealthcheck(for: record.id)
         do {
             try await activatePublishedPorts(for: record.id)
         } catch {
@@ -332,6 +366,9 @@ public actor DockerEngine {
         let selector = try await selector(for: identifier)
         let record = try await containers.inspect(selector)
         await deactivatePublishedPorts(for: record.id)
+        healthTasks.removeValue(forKey: record.id)?.cancel()
+        healthChecks.removeValue(forKey: record.id)
+        healthStates.removeValue(forKey: record.id)
         try await containers.remove(selector, force: force)
         publishedPortRequests.removeValue(forKey: record.id)
         for network in await networks.allNetworks() where network.attachments[record.id] != nil {
@@ -519,7 +556,7 @@ public actor DockerEngine {
     public func inspect(_ identifier: String) async throws -> DockerContainerInspection {
         let selector = try await selector(for: identifier)
         let record = try await containers.inspect(selector)
-        return inspection(from: record)
+        return inspection(from: record, health: healthStates[record.id])
     }
 
     public func list(includeStopped: Bool) async -> [DockerContainerSummary] {
@@ -528,6 +565,39 @@ public actor DockerEngine {
 
     private func selector(for identifier: String) async throws -> ContainerSelector {
         try await containers.selector(matching: identifier)
+    }
+
+    private func beginHealthcheck(for id: ContainerID) {
+        guard let check = healthChecks[id], !check.command.isEmpty else { return }
+        healthTasks[id]?.cancel()
+        healthTasks[id] = Task { [weak self] in
+            do {
+                if check.startPeriodNanoseconds > 0 {
+                    try await Task.sleep(nanoseconds: check.startPeriodNanoseconds)
+                }
+                while !Task.isCancelled {
+                    let exitCode = try await self?.containers.runHealthcheck(check.command, for: .id(id))
+                    await self?.recordHealthResult(for: id, exitCode: exitCode ?? 1)
+                    try await Task.sleep(nanoseconds: check.intervalNanoseconds)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                await self?.recordHealthResult(for: id, exitCode: 1)
+            }
+        }
+    }
+
+    private func recordHealthResult(for id: ContainerID, exitCode: Int32) {
+        var state = healthStates[id] ?? ContainerHealthState(status: "starting")
+        if exitCode == 0 {
+            state.status = "healthy"
+            state.failingStreak = 0
+        } else {
+            state.failingStreak += 1
+            state.status = "unhealthy"
+        }
+        healthStates[id] = state
     }
 
     private func runtimeMounts(
@@ -590,7 +660,9 @@ public actor DockerEngine {
             case .volume:
                 let name: LocalVolumeName
                 if mount.source.isEmpty {
-                    name = try LocalVolumeName("anonymous-(containerID.rawValue.prefix(12))-(UUID().uuidString.prefix(8).lowercased())")
+                    name = try LocalVolumeName(
+                        "anonymous-" + String(containerID.rawValue.prefix(12)) + "-" + UUID().uuidString.prefix(8).lowercased()
+                    )
                 } else {
                     name = try LocalVolumeName(mount.source)
                 }
@@ -729,7 +801,7 @@ public actor DockerEngine {
         )
     }
 
-    private func inspection(from record: ContainerRecord) -> DockerContainerInspection {
+    private func inspection(from record: ContainerRecord, health: ContainerHealthState?) -> DockerContainerInspection {
         DockerContainerInspection(
             id: record.id.rawValue,
             name: "/\(record.name.rawValue)",
@@ -745,7 +817,8 @@ public actor DockerEngine {
                 dead: record.state == .dead,
                 exitCode: record.exitCode ?? 0,
                 startedAt: record.startedAt.map(Self.format) ?? Self.zeroTimestamp,
-                finishedAt: record.finishedAt.map(Self.format) ?? Self.zeroTimestamp
+                finishedAt: record.finishedAt.map(Self.format) ?? Self.zeroTimestamp,
+                health: health.map { DockerContainerHealth(status: $0.status, failingStreak: $0.failingStreak) }
             ),
             config: DockerContainerConfig(
                 image: record.image.rawValue,
@@ -858,6 +931,16 @@ private struct NetworkConfiguration: Sendable {
     let labels: NetworkLabels
 }
 
+private struct ContainerHealthState: Sendable {
+    var status: String
+    var failingStreak: Int
+
+    init(status: String, failingStreak: Int = 0) {
+        self.status = status
+        self.failingStreak = failingStreak
+    }
+}
+
 public enum DockerEngineError: Error, Sendable {
     case imageNotFound(ImageReference)
     case imageMetadataUnavailable(ImageReference)
@@ -868,6 +951,7 @@ public enum DockerEngineError: Error, Sendable {
     case unsupportedNetworkFeature(DockerNetworkFeature)
     case invalidNetworkConfiguration
     case unsupportedNetworkMode(String)
+    case multipleNetworkAttachmentsUnsupported
     case publishedPortsRequireNetworkingDataPlane
     case invalidMount(String)
     case unsupportedMountType(DockerMountType)
@@ -1267,6 +1351,15 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         .json(status: 409, value: DockerError("network subnet overlaps an existing network"))
     case NetworkManagerError.hasAttachments:
         .json(status: 403, value: DockerError("network has active endpoints"))
+    case NetworkManagerError.ambiguousIDPrefix:
+        .json(status: 400, value: DockerError("network identifier is ambiguous"))
+    case NetworkManagerError.identifierInUse:
+        .json(status: 409, value: DockerError("network identifier is already in use"))
+    case NetworkAttachmentError.alreadyAttached, NetworkAttachmentError.addressInUse,
+         NetworkAttachmentError.addressOutsideSubnet, NetworkAttachmentError.duplicateAlias:
+        .json(status: 409, value: DockerError("network endpoint conflicts with an existing attachment"))
+    case NetworkAttachmentError.notAttached:
+        .json(status: 404, value: DockerError("network endpoint is not attached"))
     case DockerEngineError.unsupportedNetworkDriver(let driver):
         .json(status: 400, value: DockerError("network driver \(driver) is not supported"))
     case DockerEngineError.unsupportedNetworkIPAMDriver(let driver):
@@ -1277,6 +1370,8 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         .json(status: 400, value: DockerError("invalid network configuration"))
     case DockerEngineError.unsupportedNetworkMode(let mode):
         .json(status: 400, value: DockerError("network mode " + mode + " is not supported"))
+    case DockerEngineError.multipleNetworkAttachmentsUnsupported:
+        .json(status: 400, value: DockerError("multiple network attachments are not supported for one container"))
     case DockerEngineError.publishedPortsRequireNetworkingDataPlane:
         .json(status: 400, value: DockerError("published ports require a runtime networking data plane"))
     case DockerEngineError.invalidMount(let mount):

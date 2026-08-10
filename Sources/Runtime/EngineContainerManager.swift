@@ -249,6 +249,22 @@ public actor EngineContainerManager {
         execs[id] = ManagedExec(containerID: containerID, command: command, io: io, state: .created, exitCode: nil)
     }
 
+    /// Runs a healthcheck process without exposing it as a user-visible exec.
+    /// The native runtime owns the process and its IO; this method only
+    /// provides the exit status needed by Docker's health state machine.
+    public func runHealthcheck(_ command: [String], for selector: ContainerSelector) async throws -> Int32 {
+        let containerID = try resolve(selector)
+        guard records[containerID]?.state == .running else {
+            throw EngineContainerManagerError.notRunning(containerID, state: records[containerID]?.state ?? .dead)
+        }
+        let id = ExecID("health-" + UUID().uuidString.lowercased())
+        let io = ContainerIOConfiguration()
+        try await runtime.prepareExec(RuntimeExecSpecification(id: id, containerID: containerID, command: command, io: io))
+        try await runtime.startExec(id)
+        let output = try await runtime.waitExec(id)
+        return output.exitCode
+    }
+
     public func startExec(_ id: ExecID) async throws {
         guard var exec = execs[id] else { throw EngineContainerManagerError.execNotFound(id) }
         guard exec.state == .created else { throw EngineContainerManagerError.execNotStartable(id) }

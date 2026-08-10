@@ -12,6 +12,8 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let workingDirectory: String?
     public let user: String?
     public let hostname: String?
+    public let networkingConfig: [String: DockerNetworkEndpointConfiguration]
+    public let healthcheck: DockerHealthcheck?
     public let tty: Bool
     public let openStdin: Bool
     public let publishedPorts: [PublishedPort]
@@ -27,6 +29,8 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         case workingDirectory = "WorkingDir"
         case user = "User"
         case hostname = "Hostname"
+        case networkingConfig = "NetworkingConfig"
+        case healthcheck = "Healthcheck"
         case tty = "Tty"
         case openStdin = "OpenStdin"
         case hostConfiguration = "HostConfig"
@@ -41,6 +45,8 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         workingDirectory = try values.decodeIfPresent(String.self, forKey: .workingDirectory)
         user = try values.decodeIfPresent(String.self, forKey: .user)
         hostname = try values.decodeIfPresent(String.self, forKey: .hostname)
+        networkingConfig = try values.decodeIfPresent([String: DockerNetworkEndpointConfiguration].self, forKey: .networkingConfig) ?? [:]
+        healthcheck = try values.decodeIfPresent(DockerHealthcheck.self, forKey: .healthcheck)
         tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
         openStdin = try values.decodeIfPresent(Bool.self, forKey: .openStdin) ?? false
         let hostConfiguration = try values.decodeIfPresent(DockerHostConfiguration.self, forKey: .hostConfiguration)
@@ -48,6 +54,71 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         networkMode = hostConfiguration?.networkMode
         binds = hostConfiguration?.binds ?? []
         mounts = hostConfiguration?.mounts ?? []
+    }
+}
+
+public struct DockerHealthcheck: Decodable, Sendable, Equatable {
+    public let test: [String]
+    public let intervalNanoseconds: UInt64
+    public let timeoutNanoseconds: UInt64
+    public let startPeriodNanoseconds: UInt64
+    public let retries: Int
+
+    enum CodingKeys: String, CodingKey {
+        case test = "Test"
+        case interval = "Interval"
+        case timeout = "Timeout"
+        case startPeriod = "StartPeriod"
+        case retries = "Retries"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        test = try values.decodeIfPresent([String].self, forKey: .test) ?? []
+        intervalNanoseconds = try values.decodeIfPresent(UInt64.self, forKey: .interval) ?? 30_000_000_000
+        timeoutNanoseconds = try values.decodeIfPresent(UInt64.self, forKey: .timeout) ?? 30_000_000_000
+        startPeriodNanoseconds = try values.decodeIfPresent(UInt64.self, forKey: .startPeriod) ?? 0
+        retries = try values.decodeIfPresent(Int.self, forKey: .retries) ?? 3
+        guard intervalNanoseconds > 0, timeoutNanoseconds > 0, retries >= 0 else {
+            throw DockerContainerAPIError.invalidHealthcheck
+        }
+    }
+
+    public var isDisabled: Bool { test.first == "NONE" }
+
+    public var command: [String] {
+        guard !isDisabled else { return [] }
+        guard test.first == "CMD-SHELL" else { return Array(test.dropFirst()) }
+        return ["/bin/sh", "-c", test.dropFirst().joined(separator: " ")]
+    }
+}
+
+public struct DockerNetworkEndpointConfiguration: Decodable, Sendable {
+    public let aliases: [String]
+    public let ipv4Address: String?
+
+    enum CodingKeys: String, CodingKey {
+        case aliases = "Aliases"
+        case ipv4Address = "IPAMConfig"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        aliases = try values.decodeIfPresent([String].self, forKey: .aliases) ?? []
+        if values.contains(.ipv4Address), try !values.decodeNil(forKey: .ipv4Address) {
+            let ipam = try values.decode(DockerEndpointIPAMConfiguration.self, forKey: .ipv4Address)
+            ipv4Address = ipam.ipv4Address
+        } else {
+            ipv4Address = nil
+        }
+    }
+}
+
+private struct DockerEndpointIPAMConfiguration: Decodable, Sendable {
+    let ipv4Address: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ipv4Address = "IPv4Address"
     }
 }
 
@@ -180,6 +251,7 @@ private struct DynamicKey: CodingKey {
 public enum DockerContainerAPIError: Error, Equatable, Sendable {
     case invalidPortBinding
     case unsupportedPublishedHostAddress(String)
+    case invalidHealthcheck
 }
 
 public struct DockerContainerCreateResponse: Encodable, Sendable {
@@ -269,8 +341,9 @@ public struct DockerContainerState: Encodable, Sendable {
     public let exitCode: Int32
     public let startedAt: String
     public let finishedAt: String
+    public let health: DockerContainerHealth?
 
-    public init(status: String, running: Bool, paused: Bool, restarting: Bool, dead: Bool, exitCode: Int32, startedAt: String, finishedAt: String) {
+    public init(status: String, running: Bool, paused: Bool, restarting: Bool, dead: Bool, exitCode: Int32, startedAt: String, finishedAt: String, health: DockerContainerHealth? = nil) {
         self.status = status
         self.running = running
         self.paused = paused
@@ -279,6 +352,7 @@ public struct DockerContainerState: Encodable, Sendable {
         self.exitCode = exitCode
         self.startedAt = startedAt
         self.finishedAt = finishedAt
+        self.health = health
     }
 
     enum CodingKeys: String, CodingKey {
@@ -290,6 +364,30 @@ public struct DockerContainerState: Encodable, Sendable {
         case exitCode = "ExitCode"
         case startedAt = "StartedAt"
         case finishedAt = "FinishedAt"
+        case health = "Health"
+    }
+}
+
+public struct DockerContainerHealth: Encodable, Sendable, Equatable {
+    public let status: String
+    public let failingStreak: Int
+
+    public init(status: String, failingStreak: Int = 0) {
+        self.status = status
+        self.failingStreak = failingStreak
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case status = "Status"
+        case failingStreak = "FailingStreak"
+        case log = "Log"
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(status, forKey: .status)
+        try values.encode(failingStreak, forKey: .failingStreak)
+        try values.encode([String](), forKey: .log)
     }
 }
 
