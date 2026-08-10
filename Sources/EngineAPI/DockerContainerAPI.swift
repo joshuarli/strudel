@@ -6,6 +6,7 @@ import EngineModel
 /// instead of being ignored.
 public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let image: String
+    public let labels: [String: String]
     public let command: [String]?
     public let entrypoint: [String]?
     public let environment: [String]?
@@ -23,6 +24,7 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case image = "Image"
+        case labels = "Labels"
         case command = "Cmd"
         case entrypoint = "Entrypoint"
         case environment = "Env"
@@ -39,6 +41,7 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         image = try values.decode(String.self, forKey: .image)
+        labels = try values.decodeIfPresent([String: String].self, forKey: .labels) ?? [:]
         command = try values.decodeIfPresent([String].self, forKey: .command)
         entrypoint = try values.decodeIfPresent([String].self, forKey: .entrypoint)
         environment = try values.decodeIfPresent([String].self, forKey: .environment)
@@ -277,8 +280,20 @@ public struct DockerContainerSummary: Encodable, Sendable {
     public let created: Int64
     public let state: String
     public let status: String
+    public let labels: [String: String]
+    public let networkSettings: DockerContainerNetworkSettings
 
-    public init(id: String, names: [String], image: String, command: String, created: Int64, state: String, status: String) {
+    public init(
+        id: String,
+        names: [String],
+        image: String,
+        command: String,
+        created: Int64,
+        state: String,
+        status: String,
+        labels: [String: String] = [:],
+        networkSettings: DockerContainerNetworkSettings = DockerContainerNetworkSettings()
+    ) {
         self.id = id
         self.names = names
         self.image = image
@@ -286,6 +301,8 @@ public struct DockerContainerSummary: Encodable, Sendable {
         self.created = created
         self.state = state
         self.status = status
+        self.labels = labels
+        self.networkSettings = networkSettings
     }
 
     enum CodingKeys: String, CodingKey {
@@ -296,6 +313,56 @@ public struct DockerContainerSummary: Encodable, Sendable {
         case created = "Created"
         case state = "State"
         case status = "Status"
+        case labels = "Labels"
+        case networkSettings = "NetworkSettings"
+    }
+}
+
+/// The subset of Docker's network attachment response needed by Compose and
+/// Docker clients when reconciling an existing container.
+public struct DockerContainerNetworkSettings: Encodable, Sendable {
+    public let networks: [String: DockerContainerNetworkEndpoint]
+
+    public init(networks: [String: DockerContainerNetworkEndpoint] = [:]) {
+        self.networks = networks
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case networks = "Networks"
+    }
+}
+
+public struct DockerContainerNetworkEndpoint: Encodable, Sendable {
+    public let networkID: String
+    public let endpointID: String
+    public let gateway: String
+    public let ipAddress: String
+    public let ipPrefixLength: Int
+    public let aliases: [String]
+
+    public init(
+        networkID: String,
+        endpointID: String,
+        gateway: String,
+        ipAddress: String,
+        ipPrefixLength: Int,
+        aliases: [String] = []
+    ) {
+        self.networkID = networkID
+        self.endpointID = endpointID
+        self.gateway = gateway
+        self.ipAddress = ipAddress
+        self.ipPrefixLength = ipPrefixLength
+        self.aliases = aliases
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case networkID = "NetworkID"
+        case endpointID = "EndpointID"
+        case gateway = "Gateway"
+        case ipAddress = "IPAddress"
+        case ipPrefixLength = "IPPrefixLen"
+        case aliases = "Aliases"
     }
 }
 
@@ -308,8 +375,19 @@ public struct DockerContainerInspection: Encodable, Sendable {
     public let image: String
     public let state: DockerContainerState
     public let config: DockerContainerConfig
+    public let networkSettings: DockerContainerNetworkSettings
 
-    public init(id: String, name: String, created: String, path: String, arguments: [String], image: String, state: DockerContainerState, config: DockerContainerConfig) {
+    public init(
+        id: String,
+        name: String,
+        created: String,
+        path: String,
+        arguments: [String],
+        image: String,
+        state: DockerContainerState,
+        config: DockerContainerConfig,
+        networkSettings: DockerContainerNetworkSettings = DockerContainerNetworkSettings()
+    ) {
         self.id = id
         self.name = name
         self.created = created
@@ -318,6 +396,7 @@ public struct DockerContainerInspection: Encodable, Sendable {
         self.image = image
         self.state = state
         self.config = config
+        self.networkSettings = networkSettings
     }
 
     enum CodingKeys: String, CodingKey {
@@ -329,6 +408,7 @@ public struct DockerContainerInspection: Encodable, Sendable {
         case image = "Image"
         case state = "State"
         case config = "Config"
+        case networkSettings = "NetworkSettings"
     }
 }
 
@@ -393,13 +473,22 @@ public struct DockerContainerHealth: Encodable, Sendable, Equatable {
 
 public struct DockerContainerConfig: Encodable, Sendable {
     public let image: String
+    public let labels: [String: String]
     public let command: [String]
     public let entrypoint: [String]
     public let tty: Bool
     public let openStdin: Bool
 
-    public init(image: String, command: [String], entrypoint: [String], tty: Bool, openStdin: Bool) {
+    public init(
+        image: String,
+        command: [String],
+        entrypoint: [String],
+        tty: Bool,
+        openStdin: Bool,
+        labels: [String: String] = [:]
+    ) {
         self.image = image
+        self.labels = labels
         self.command = command
         self.entrypoint = entrypoint
         self.tty = tty
@@ -408,6 +497,7 @@ public struct DockerContainerConfig: Encodable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case image = "Image"
+        case labels = "Labels"
         case command = "Cmd"
         case entrypoint = "Entrypoint"
         case tty = "Tty"

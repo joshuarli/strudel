@@ -179,6 +179,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
     public let id: ContainerID
     public let name: ContainerName
     public let image: ImageReference
+    public let labels: [String: String]
     public let command: [String]
     public let io: ContainerIOConfiguration
     public let runtimeConfiguration: ContainerRuntimeConfiguration
@@ -192,6 +193,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         id: ContainerID,
         name: ContainerName,
         image: ImageReference,
+        labels: [String: String] = [:],
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         runtimeConfiguration: ContainerRuntimeConfiguration = ContainerRuntimeConfiguration(),
@@ -207,6 +209,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         self.id = id
         self.name = name
         self.image = image
+        self.labels = labels
         self.command = command
         self.io = io
         self.runtimeConfiguration = runtimeConfiguration
@@ -277,6 +280,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         case id
         case name
         case image
+        case labels
         case command
         case io
         case runtimeConfiguration
@@ -293,6 +297,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
             id: values.decode(ContainerID.self, forKey: .id),
             name: values.decode(ContainerName.self, forKey: .name),
             image: values.decode(ImageReference.self, forKey: .image),
+            labels: try values.decodeIfPresent([String: String].self, forKey: .labels) ?? [:],
             command: values.decode([String].self, forKey: .command),
             io: try values.decodeIfPresent(ContainerIOConfiguration.self, forKey: .io) ?? ContainerIOConfiguration(),
             runtimeConfiguration: try values.decodeIfPresent(ContainerRuntimeConfiguration.self, forKey: .runtimeConfiguration) ?? ContainerRuntimeConfiguration(),

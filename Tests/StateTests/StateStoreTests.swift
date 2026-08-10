@@ -80,6 +80,24 @@ func stateStoreUsesDeterministicNamespacesAndAtomicallyReplacesRecords() async t
 }
 
 @Test
+func stateStoreListsAnEmptyNamespaceOnAFreshRoot() async throws {
+    let rootURL = try temporaryStateRoot()
+    defer { try? FileManager.default.removeItem(at: rootURL) }
+
+    let store = StateStore(rootURL: rootURL)
+
+    #expect(try await store.list(NetworkRecord.self).isEmpty)
+    #expect(
+        FileManager.default.fileExists(
+            atPath: rootURL
+                .appendingPathComponent("state", isDirectory: true)
+                .appendingPathComponent("networks", isDirectory: true)
+                .path
+        )
+    )
+}
+
+@Test
 func stateStorePromotesAValidTemporaryRecordAfterInterruptedWrite() async throws {
     let rootURL = try temporaryStateRoot()
     defer { try? FileManager.default.removeItem(at: rootURL) }

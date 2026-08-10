@@ -80,10 +80,22 @@ public actor ContainerizationBuildKitGuestRuntime: BuildKitGuestRuntime {
                 process.cpus = 2
                 process.memoryInBytes = 4 * 1_024 * 1_024 * 1_024
                 process.process.arguments = [
+                    // ContainerManager starts the configured process directly;
+                    // it does not re-apply the OCI image entrypoint after the
+                    // command is overridden. The official rootless image's
+                    // entrypoint is rootlesskit buildkitd, so preserve both
+                    // stages explicitly or buildkitd exits before serving.
+                    "/usr/bin/rootlesskit",
                     "/usr/bin/buildkitd",
                     "--addr", "unix://" + Self.guestSocketPath,
                     "--root", Self.guestCachePath,
                     "--oci-worker-rootless",
+                    // The guest's root filesystem is itself backed by a VM
+                    // block device; rootless overlayfs cannot mount executor
+                    // files such as resolv.conf reliably on this nesting
+                    // boundary. Native snapshots trade throughput for a
+                    // portable rootless worker.
+                    "--oci-worker-snapshotter=native",
                     "--oci-worker-no-process-sandbox",
                 ]
                 process.mounts.append(
@@ -98,6 +110,12 @@ public actor ContainerizationBuildKitGuestRuntime: BuildKitGuestRuntime {
                         destination: Self.guestCachePath
                     )
                 )
+                // VZNATNetworkDeviceAttachment routes traffic through the
+                // host but does not serve DNS on the guest gateway address.
+                // Containerization's default resolver is reachable through
+                // that NAT path; do not inherit ContainerManager's gateway
+                // resolver override here.
+                process.dns = DNS()
                 process.sockets = [
                     UnixSocketConfiguration(
                         source: URL(fileURLWithPath: Self.guestSocketPath),
@@ -261,9 +279,12 @@ private struct BuildKitNATNetwork: Network {
     private var allocations: [String: ContainerizationExtras.IPv4Address] = [:]
 
     init() throws {
-        subnet = try CIDRv4("192.168.65.0/24")
-        gateway = try ContainerizationExtras.IPv4Address("192.168.65.1")
-        nextAddress = try ContainerizationExtras.IPv4Address("192.168.65.2").value
+        // VZNATNetworkDeviceAttachment exposes Apple's fixed 192.168.64.0/24
+        // NAT network. The guest address must be on that subnet or the
+        // advertised gateway and DNS service are unreachable.
+        subnet = try CIDRv4("192.168.64.0/24")
+        gateway = try ContainerizationExtras.IPv4Address("192.168.64.1")
+        nextAddress = try ContainerizationExtras.IPv4Address("192.168.64.2").value
     }
 
     mutating func createInterface(_ id: String) throws -> (any Interface)? {

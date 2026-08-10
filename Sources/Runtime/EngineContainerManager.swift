@@ -25,6 +25,7 @@ public actor EngineContainerManager {
         id: ContainerID,
         name: ContainerName,
         image: ImageReference,
+        labels: [String: String] = [:],
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         networking: Bool = true,
@@ -61,6 +62,7 @@ public actor EngineContainerManager {
             id: id,
             name: name,
             image: image,
+            labels: labels,
             command: command,
             io: io,
             runtimeConfiguration: runtimeConfiguration

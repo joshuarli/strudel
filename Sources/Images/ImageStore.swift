@@ -185,7 +185,7 @@ public actor EngineImageStore {
                 let layerURL = try archiveMember(layer, in: root)
                 let blob = try writer.create(from: layerURL)
                 layerDescriptors.append(ContainerizationOCI.Descriptor(
-                    mediaType: MediaTypes.dockerImageLayer,
+                    mediaType: try Self.dockerLayerMediaType(at: layerURL),
                     digest: blob.digest.digestString,
                     size: blob.size
                 ))
@@ -229,6 +229,20 @@ public actor EngineImageStore {
                 architecture: .arm64
             )
         }
+    }
+
+    private static func dockerLayerMediaType(at url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let signature = try handle.read(upToCount: 2) ?? Data()
+        // Docker's save format does not record compression in manifest.json.
+        // BuildKit emits gzip-compressed layer.tar members, while older
+        // producers may emit an uncompressed tar, so recover the OCI media
+        // type from the file signature before runtime unpacking.
+        if signature == Data([0x1f, 0x8b]) {
+            return MediaTypes.dockerImageLayerGzip
+        }
+        return MediaTypes.dockerImageLayer
     }
 
     private func archiveMember(_ name: String, in root: URL) throws -> URL {

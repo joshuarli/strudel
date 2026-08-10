@@ -1,5 +1,6 @@
 import Containerization
 import ContainerizationArchive
+import ContainerizationOCI
 import EngineModel
 import Foundation
 import Images
@@ -12,7 +13,11 @@ func dockerSaveArchiveLoadsIntoTheNativeImageStore() async throws {
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: root) }
 
-    let layer = Data("layer bytes".utf8)
+    let layerArchive = root.appendingPathComponent("layer-content.tar.gz")
+    let layerWriter = try ArchiveWriter(format: .paxRestricted, filter: .gzip, file: layerArchive)
+    try writeArchiveEntry(Data("layer bytes".utf8), named: "layer-file", to: layerWriter)
+    try layerWriter.finishEncoding()
+    let layer = try Data(contentsOf: layerArchive)
     let config = Data(
         ("{\"architecture\":\"arm64\",\"os\":\"linux\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:" +
             String(repeating: "0", count: 64) + "\"]},\"config\":{}}" ).utf8
@@ -37,7 +42,9 @@ func dockerSaveArchiveLoadsIntoTheNativeImageStore() async throws {
 
     #expect(loaded.count == 1)
     #expect(loaded.first?.reference.rawValue == "docker.io/example/load:latest")
-    _ = try await nativeStore.get(reference: "docker.io/example/load:latest")
+    let image = try await nativeStore.get(reference: "docker.io/example/load:latest")
+    let imageManifest = try await image.manifest(for: .current)
+    #expect(imageManifest.layers.first?.mediaType == MediaTypes.dockerImageLayerGzip)
 }
 
 private func writeArchiveEntry(

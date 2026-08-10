@@ -10,10 +10,18 @@ public actor HTTPServer {
         let bodyFile: URL?
     }
 
-    private struct SocketBodyReader {
+    struct SocketBodyReader {
         let descriptor: Int32
         var buffered: Data
         var offset: Int = 0
+
+        init(descriptor: Int32, buffered: Data) {
+            self.descriptor = descriptor
+            // A Data slice can be empty while retaining a non-zero start
+            // index. The reader tracks offsets from zero, so normalize the
+            // slice before using it with integer offsets.
+            self.buffered = Data(buffered)
+        }
 
         mutating func readLine() throws -> Data {
             while true {

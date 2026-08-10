@@ -395,6 +395,7 @@ public actor DockerEngine {
                 id: id,
                 name: name,
                 image: image,
+                labels: request.labels,
                 command: command,
                 io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.openStdin),
                 networking: network != nil,
@@ -682,7 +683,11 @@ public actor DockerEngine {
     public func inspect(_ identifier: String) async throws -> DockerContainerInspection {
         let selector = try await selector(for: identifier)
         let record = try await containers.inspect(selector)
-        return inspection(from: record, health: healthStates[record.id])
+        return inspection(
+            from: record,
+            health: healthStates[record.id],
+            networkSettings: await networkSettings(for: record.id)
+        )
     }
 
     public func statistics(_ identifier: String) async throws -> DockerContainerStats {
@@ -723,7 +728,16 @@ public actor DockerEngine {
     }
 
     public func list(includeStopped: Bool) async -> [DockerContainerSummary] {
-        (await containers.list(includeStopped: includeStopped)).map(summary(from:))
+        var summaries: [DockerContainerSummary] = []
+        for record in await containers.list(includeStopped: includeStopped) {
+            summaries.append(
+                summary(
+                    from: record,
+                    networkSettings: await networkSettings(for: record.id)
+                )
+            )
+        }
+        return summaries
     }
 
     private func selector(for identifier: String) async throws -> ContainerSelector {
@@ -952,7 +966,10 @@ public actor DockerEngine {
         )
     }
 
-    private func summary(from record: ContainerRecord) -> DockerContainerSummary {
+    private func summary(
+        from record: ContainerRecord,
+        networkSettings: DockerContainerNetworkSettings
+    ) -> DockerContainerSummary {
         DockerContainerSummary(
             id: record.id.rawValue,
             names: ["/\(record.name.rawValue)"],
@@ -960,11 +977,17 @@ public actor DockerEngine {
             command: record.command.joined(separator: " "),
             created: Int64(record.createdAt.timeIntervalSince1970),
             state: record.state.rawValue,
-            status: status(for: record)
+            status: status(for: record),
+            labels: record.labels,
+            networkSettings: networkSettings
         )
     }
 
-    private func inspection(from record: ContainerRecord, health: ContainerHealthState?) -> DockerContainerInspection {
+    private func inspection(
+        from record: ContainerRecord,
+        health: ContainerHealthState?,
+        networkSettings: DockerContainerNetworkSettings
+    ) -> DockerContainerInspection {
         DockerContainerInspection(
             id: record.id.rawValue,
             name: "/\(record.name.rawValue)",
@@ -988,9 +1011,27 @@ public actor DockerEngine {
                 command: record.command,
                 entrypoint: [],
                 tty: record.io.terminal,
-                openStdin: record.io.openStdin
-            )
+                openStdin: record.io.openStdin,
+                labels: record.labels
+            ),
+            networkSettings: networkSettings
         )
+    }
+
+    private func networkSettings(for containerID: ContainerID) async -> DockerContainerNetworkSettings {
+        var endpoints: [String: DockerContainerNetworkEndpoint] = [:]
+        for network in await networks.allNetworks() {
+            guard let attachment = network.attachments[containerID] else { continue }
+            endpoints[network.name.rawValue] = DockerContainerNetworkEndpoint(
+                networkID: network.id.rawValue,
+                endpointID: containerID.rawValue,
+                gateway: network.subnet.gateway.description,
+                ipAddress: attachment.ipv4Address.description,
+                ipPrefixLength: Int(network.subnet.prefixLength),
+                aliases: attachment.aliases.map(\.rawValue)
+            )
+        }
+        return DockerContainerNetworkSettings(networks: endpoints)
     }
 
     private func status(for record: ContainerRecord) -> String {

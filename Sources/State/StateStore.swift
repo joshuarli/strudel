@@ -330,6 +330,7 @@ public actor StateStore {
 
     private func recordDirectory<Record: PersistedStateRecord>(for _: Record.Type) throws -> URL {
         let directory = Record.stateDirectory
+        try ensureDirectory(at: stateURL)
         let url = stateURL.appendingPathComponent(directory.rawValue, isDirectory: true)
         try ensureDirectory(at: url)
         return url
