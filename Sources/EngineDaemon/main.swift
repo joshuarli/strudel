@@ -3,6 +3,8 @@ import Engine
 import EngineModel
 import Images
 import Runtime
+import State
+import Volumes
 import Darwin
 import Foundation
 
@@ -46,7 +48,10 @@ struct EngineDaemon {
                 stateRoot: stateRoot
             )
             let images = EngineImageStore(nativeStore: await runtime.imageStore())
-            let engine = DockerEngine(images: images, runtime: runtime)
+            let stateStore = StateStore(rootURL: stateRoot)
+            let volumes = VolumeManager(rootURL: stateRoot.appendingPathComponent("volumes", isDirectory: true))
+            let engine = DockerEngine(images: images, runtime: runtime, volumes: volumes, stateStore: stateStore)
+            try await engine.recover()
             await DockerEngineRoutes.register(on: router, engine: engine)
         }
         let server = HTTPServer(socketPath: socketPath, router: router)

@@ -71,7 +71,7 @@ let package = Package(
         ),
         .target(
             name: "Engine",
-            dependencies: ["EngineAPI", "EngineModel", "Images", "Networking", "Runtime", "Volumes"],
+            dependencies: ["EngineAPI", "EngineModel", "Images", "Networking", "Runtime", "State", "Volumes"],
             path: "Sources/Engine",
             swiftSettings: swift6Settings + releaseSettings
         ),

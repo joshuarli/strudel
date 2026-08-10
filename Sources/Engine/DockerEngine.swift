@@ -4,6 +4,7 @@ import Foundation
 import Images
 import Networking
 import Runtime
+import State
 import Volumes
 
 /// The M2 Docker semantic layer. It translates typed Engine API DTOs to the
@@ -14,6 +15,7 @@ public actor DockerEngine {
     private let containers: EngineContainerManager
     private let networks: NetworkManager
     private let volumes: VolumeManager
+    private let stateStore: StateStore?
     private let portForwarder: PortForwarder
     private let events: EngineEventBus
     private var publishedPortRequests: [ContainerID: [PublishedPort]] = [:]
@@ -27,6 +29,7 @@ public actor DockerEngine {
         runtime: any Runtime,
         networks: NetworkManager = NetworkManager(),
         volumes: VolumeManager = VolumeManager(),
+        stateStore: StateStore? = nil,
         portForwarder: PortForwarder = PortForwarder(),
         events: EngineEventBus = EngineEventBus()
     ) {
@@ -34,8 +37,23 @@ public actor DockerEngine {
         self.containers = EngineContainerManager(runtime: runtime)
         self.networks = networks
         self.volumes = volumes
+        self.stateStore = stateStore
         self.portForwarder = portForwarder
         self.events = events
+    }
+
+    /// Loads durable Engine metadata before the HTTP socket is exposed. Native
+    /// guests are intentionally not fabricated from state files: containers
+    /// whose process/VM disappeared are restored as inspectable stopped
+    /// records and must be recreated by a future start path.
+    public func recover() async throws {
+        guard let stateStore else { return }
+        for network in try await stateStore.list(NetworkRecord.self) {
+            try? await networks.restore(network)
+        }
+        for container in try await stateStore.list(ContainerRecord.self) {
+            try? await containers.restore(container)
+        }
     }
 
     public func createNetwork(_ request: DockerNetworkCreateRequest) async throws -> DockerNetworkCreateResponse {
@@ -45,6 +63,7 @@ public actor DockerEngine {
             subnet: configuration.subnet,
             labels: configuration.labels
         )
+        try? await stateStore?.save(record)
         return DockerNetworkCreateResponse(id: record.id.rawValue)
     }
 
@@ -72,6 +91,9 @@ public actor DockerEngine {
     public func removeNetwork(_ identifier: String) async throws {
         let network = try await networks.resolve(identifier)
         try await networks.remove(network.id)
+        if let stateStore {
+            try? await stateStore.delete(NetworkRecord.self, for: network.id)
+        }
     }
 
     public func listVolumes() async throws -> DockerVolumeListResponse {
@@ -87,6 +109,7 @@ public actor DockerEngine {
             name = try LocalVolumeName("strudel-" + UUID().uuidString.lowercased())
         }
         let record = try await volumes.create(name: name, driver: request.driver, labels: request.labels)
+        try? await stateStore?.save(VolumeRecord(name: record.name.engineName, mountPath: record.mountPath.path, createdAt: record.createdAt))
         return DockerVolumeResource(record: record)
     }
 
@@ -99,7 +122,11 @@ public actor DockerEngine {
     }
 
     public func removeVolume(_ rawName: String) async throws {
-        try await volumes.remove(try LocalVolumeName(rawName))
+        let name = try LocalVolumeName(rawName)
+        try await volumes.remove(name)
+        if let stateStore {
+            try? await stateStore.delete(VolumeRecord.self, for: name.engineName)
+        }
     }
 
     public func connectNetwork(_ identifier: String, request: DockerNetworkConnectRequest) async throws {
@@ -119,6 +146,9 @@ public actor DockerEngine {
             requestedAddress: requestedAddress,
             to: network.id
         )
+        if let updated = await networks.network(for: network.id) {
+            try? await stateStore?.save(updated)
+        }
     }
 
     public func disconnectNetwork(_ identifier: String, request: DockerNetworkDisconnectRequest) async throws {
@@ -126,6 +156,9 @@ public actor DockerEngine {
         let selector = try await containers.selector(matching: request.container)
         let record = try await containers.inspect(selector)
         try await networks.detach(containerID: record.id, from: network.id)
+        if let updated = await networks.network(for: network.id) {
+            try? await stateStore?.save(updated)
+        }
     }
 
     public func pull(image rawReference: String, tag: String?) async throws -> DockerImagePullProgress {
@@ -270,6 +303,9 @@ public actor DockerEngine {
                 requestedAddress: requestedAddress,
                 to: network.id
             )
+            if let updated = await networks.network(for: network.id) {
+                try? await stateStore?.save(updated)
+            }
         }
         let hostEntries: [RuntimeHostEntry] = if let network {
             await runtimeHostEntries(for: network)
@@ -306,6 +342,7 @@ public actor DockerEngine {
             throw error
         }
         await events.publish(EngineEvent(action: .create, containerID: id))
+        try? await stateStore?.save(record)
         if let healthcheck = request.healthcheck, !healthcheck.isDisabled {
             healthChecks[id] = healthcheck
             healthStates[id] = ContainerHealthState(status: "starting")
@@ -323,6 +360,7 @@ public actor DockerEngine {
             throw error
         }
         beginHealthcheck(for: record.id)
+        try? await stateStore?.save(record)
         await events.publish(EngineEvent(action: .start, containerID: record.id))
     }
 
@@ -332,6 +370,7 @@ public actor DockerEngine {
         await deactivatePublishedPorts(for: record.id)
         healthTasks.removeValue(forKey: record.id)?.cancel()
         healthStates[record.id] = ContainerHealthState(status: "none")
+        try? await stateStore?.save(record)
         await events.publish(EngineEvent(action: .stop, containerID: record.id))
     }
 
@@ -340,6 +379,7 @@ public actor DockerEngine {
         let record = try await containers.restart(selector)
         healthTasks.removeValue(forKey: record.id)?.cancel()
         beginHealthcheck(for: record.id)
+        try? await stateStore?.save(record)
         do {
             try await activatePublishedPorts(for: record.id)
         } catch {
@@ -370,9 +410,15 @@ public actor DockerEngine {
         healthChecks.removeValue(forKey: record.id)
         healthStates.removeValue(forKey: record.id)
         try await containers.remove(selector, force: force)
+        if let stateStore {
+            try? await stateStore.delete(ContainerRecord.self, for: record.id)
+        }
         publishedPortRequests.removeValue(forKey: record.id)
         for network in await networks.allNetworks() where network.attachments[record.id] != nil {
             try? await networks.detach(containerID: record.id, from: network.id)
+            if let updated = await networks.network(for: network.id) {
+                try? await stateStore?.save(updated)
+            }
         }
         await events.publish(EngineEvent(action: .destroy, containerID: record.id))
     }

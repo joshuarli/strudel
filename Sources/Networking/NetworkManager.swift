@@ -68,6 +68,10 @@ public actor NetworkManager {
         identifiersByName[network.name] = network.id
     }
 
+    public func restore(_ network: NetworkRecord) throws {
+        try insert(network)
+    }
+
     @discardableResult
     public func attach(
         containerID: ContainerID,

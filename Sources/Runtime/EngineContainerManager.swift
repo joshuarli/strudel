@@ -62,6 +62,25 @@ public actor EngineContainerManager {
         return record
     }
 
+    /// Restores metadata for a container whose native resources are not
+    /// reconstructed until a future runtime preparation. A process observed
+    /// as running when the daemon died is conservatively marked dead rather
+    /// than reported as alive without a guest behind it.
+    public func restore(_ input: ContainerRecord) throws {
+        guard records[input.id] == nil else {
+            throw EngineContainerManagerError.duplicateID(input.id)
+        }
+        guard identifiersByName[input.name] == nil else {
+            throw EngineContainerManagerError.duplicateName(input.name)
+        }
+        var record = input
+        if record.state == .running || record.state == .paused {
+            try record.markDead()
+        }
+        records[record.id] = record
+        identifiersByName[record.name] = record.id
+    }
+
     public func networkEndpoint(for selector: ContainerSelector) async throws -> RuntimeNetworkEndpoint? {
         try await runtime.networkEndpoint(for: resolve(selector))
     }
@@ -138,7 +157,13 @@ public actor EngineContainerManager {
         for waiter in outputWaiters {
             waiter.resume(throwing: RuntimeError.containerNotFound(id))
         }
-        try await runtime.destroy(id)
+        do {
+            try await runtime.destroy(id)
+        } catch RuntimeError.containerNotFound {
+            // Metadata restored after a daemon restart may not have a native
+            // guest object. Removing that stale runtime identity is still a
+            // valid Docker operation.
+        }
         records.removeValue(forKey: id)
         specifications.removeValue(forKey: id)
         identifiersByName.removeValue(forKey: record.name)
