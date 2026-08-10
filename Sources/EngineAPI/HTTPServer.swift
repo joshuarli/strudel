@@ -44,6 +44,7 @@ public actor HTTPServer {
                 do {
                     let requestData = try Self.readRequest(from: client)
                     let request = try HTTPRequest(rawData: requestData)
+                    connection.appendInbound(request.trailingData)
                     if let response = try await router.handle(request, on: connection) {
                         try connection.write(response.serialized())
                     }
@@ -114,6 +115,8 @@ public actor HTTPServer {
 /// request or hijacked session completes.
 public final class HTTPConnection: @unchecked Sendable {
     private let descriptor: Int32
+    private let inputLock = NSLock()
+    private var pendingInput = Data()
 
     init(descriptor: Int32) {
         self.descriptor = descriptor
@@ -134,6 +137,38 @@ public final class HTTPConnection: @unchecked Sendable {
                 offset += Int(count)
             }
         }
+    }
+
+    /// Reads raw bytes after an endpoint has taken ownership of this
+    /// connection (for example Docker attach stdin). `nil` is a clean client
+    /// half-close; callers must not attempt another HTTP parse afterward.
+    public func read(maximumBytes: Int = 4096) throws -> Data? {
+        precondition(maximumBytes > 0)
+        if let buffered = inputLock.withLock({ () -> Data? in
+            guard !pendingInput.isEmpty else { return nil }
+            let count = min(maximumBytes, pendingInput.count)
+            let result = pendingInput.prefix(count)
+            pendingInput.removeFirst(count)
+            return Data(result)
+        }) {
+            return buffered
+        }
+        var buffer = [UInt8](repeating: 0, count: maximumBytes)
+        let count = unsafe buffer.withUnsafeMutableBytes { bytes in
+            unsafe strudel_socket_read(descriptor, bytes.baseAddress, bytes.count)
+        }
+        if count == 0 {
+            return nil
+        }
+        guard count > 0 else {
+            throw SocketError.systemCall("read", errno: strudel_socket_errno())
+        }
+        return Data(buffer.prefix(Int(count)))
+    }
+
+    func appendInbound(_ data: Data) {
+        guard !data.isEmpty else { return }
+        inputLock.withLock { pendingInput.append(data) }
     }
 }
 

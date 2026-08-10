@@ -33,7 +33,13 @@ public actor DockerEngine {
         }
         let id = ContainerID(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
         let name = try ContainerName(requestedName ?? "strudel-\(id.rawValue.prefix(12))")
-        let record = try await containers.create(id: id, name: name, image: image, command: command)
+        let record = try await containers.create(
+            id: id,
+            name: name,
+            image: image,
+            command: command,
+            io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.openStdin)
+        )
         return DockerContainerCreateResponse(id: record.id.rawValue)
     }
 
@@ -45,8 +51,71 @@ public actor DockerEngine {
         _ = try await containers.stop(try await selector(for: identifier))
     }
 
+    public func kill(_ identifier: String, signal: DockerSignal) async throws {
+        try await containers.signal(signal.rawValue, to: try await selector(for: identifier))
+    }
+
+    public func resize(_ identifier: String, size: RuntimeTerminalSize) async throws {
+        try await containers.resize(size, for: try await selector(for: identifier))
+    }
+
+    public func resizeExec(_ id: String, size: RuntimeTerminalSize) async throws {
+        try await containers.resizeExec(ExecID(id), to: size)
+    }
+
     public func remove(_ identifier: String, force: Bool) async throws {
         try await containers.remove(try await selector(for: identifier), force: force)
+    }
+
+    public func createExec(_ identifier: String, request: DockerExecCreateRequest) async throws -> DockerExecCreateResponse {
+        guard !request.command.isEmpty else {
+            throw DockerEngineError.invalidRequest
+        }
+        let id = ExecID(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased())
+        try await containers.createExec(
+            id: id,
+            in: try await selector(for: identifier),
+            command: request.command,
+            io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.attachStdin)
+        )
+        return DockerExecCreateResponse(id: id.rawValue)
+    }
+
+    public func startExec(_ id: String, connection: HTTPConnection) async -> HTTPResponse? {
+        let execID = ExecID(id)
+        let io: ContainerIOConfiguration
+        do {
+            io = try await containers.execIOConfiguration(for: execID)
+            try await containers.startExec(execID)
+        } catch {
+            return dockerResponse(for: error)
+        }
+        do {
+            try connection.write(Data(Self.attachUpgrade.utf8))
+            let inputTask: Task<Void, Never>? = if io.openStdin {
+                Self.forwardExecStdin(connection: connection, id: execID, containers: containers)
+            } else { nil }
+            defer { inputTask?.cancel() }
+            let output = try await containers.execOutputStream(for: execID)
+            for await chunk in output {
+                try connection.write(io.terminal ? chunk.data : DockerLogFrame(stream: chunk.dockerStream, payload: chunk.data).encoded())
+            }
+        } catch {}
+        return nil
+    }
+
+    public func inspectExec(_ id: String) async throws -> DockerExecInspection {
+        let exec = try await containers.inspectExec(ExecID(id))
+        return DockerExecInspection(
+            id: exec.id.rawValue,
+            running: exec.running,
+            exitCode: exec.exitCode ?? 0,
+            processConfig: DockerExecProcessConfig(
+                entrypoint: exec.command.first ?? "",
+                arguments: Array(exec.command.dropFirst()),
+                tty: exec.io.terminal
+            )
+        )
     }
 
     /// Implements Docker's non-TTY attach stream over an already upgraded
@@ -54,20 +123,30 @@ public actor DockerEngine {
     /// with incremental output, stdin, TTY, and resize support.
     public func attach(_ identifier: String, connection: HTTPConnection) async -> HTTPResponse? {
         let selector: ContainerSelector
+        let io: ContainerIOConfiguration
         do {
             selector = try await self.selector(for: identifier)
+            io = try await containers.ioConfiguration(for: selector)
         } catch {
             return dockerResponse(for: error)
         }
 
         do {
             try connection.write(Data(Self.attachUpgrade.utf8))
-            let output = try await containers.output(for: selector)
-            if !output.stdout.isEmpty {
-                try connection.write(DockerLogFrame(stream: .stdout, payload: output.stdout).encoded())
+            let stdinTask: Task<Void, Never>? = if io.openStdin {
+                Self.forwardAttachStdin(
+                    connection: connection,
+                    selector: selector,
+                    containers: containers
+                )
+            } else {
+                nil
             }
-            if !output.stderr.isEmpty {
-                try connection.write(DockerLogFrame(stream: .stderr, payload: output.stderr).encoded())
+            defer { stdinTask?.cancel() }
+            let output = try await containers.outputStream(for: selector)
+            for await chunk in output {
+                let data = io.terminal ? chunk.data : DockerLogFrame(stream: chunk.dockerStream, payload: chunk.data).encoded()
+                try connection.write(data)
             }
         } catch {
             // Once the HTTP upgrade is acknowledged, a Docker client expects
@@ -104,6 +183,42 @@ public actor DockerEngine {
             // `/wait` has already acknowledged its headers. As with an
             // upgraded attach stream, terminate the connection instead of
             // appending an invalid second HTTP envelope.
+        }
+        return nil
+    }
+
+    /// Streams Docker's multiplexed log frames over a chunked HTTP body. A
+    /// non-following client receives the captured history; a following client
+    /// remains subscribed until the native process exits.
+    public func streamLogs(_ identifier: String, follow: Bool, connection: HTTPConnection) async -> HTTPResponse? {
+        let selector: ContainerSelector
+        let io: ContainerIOConfiguration
+        do {
+            selector = try await self.selector(for: identifier)
+            io = try await containers.ioConfiguration(for: selector)
+        } catch {
+            return dockerResponse(for: error)
+        }
+
+        do {
+            try connection.write(Data(Self.logsResponseHeader.utf8))
+            if follow {
+                let output = try await containers.outputStream(for: selector)
+                for await chunk in output {
+                    let bytes = io.terminal ? chunk.data : DockerLogFrame(stream: chunk.dockerStream, payload: chunk.data).encoded()
+                    try connection.write(Self.chunk(bytes))
+                }
+            } else {
+                let output = try await containers.outputSnapshot(for: selector)
+                for chunk in output {
+                    let bytes = io.terminal ? chunk.data : DockerLogFrame(stream: chunk.dockerStream, payload: chunk.data).encoded()
+                    try connection.write(Self.chunk(bytes))
+                }
+            }
+            try connection.write(Data("0\r\n\r\n".utf8))
+        } catch {
+            // The response headers already identify this as a Docker stream;
+            // terminate on transport/runtime failure rather than corrupt it.
         }
         return nil
     }
@@ -156,8 +271,8 @@ public actor DockerEngine {
                 image: record.image.rawValue,
                 command: record.command,
                 entrypoint: [],
-                tty: false,
-                openStdin: false
+                tty: record.io.terminal,
+                openStdin: record.io.openStdin
             )
         )
     }
@@ -188,6 +303,10 @@ public actor DockerEngine {
         "Content-Type: application/json\r\n" +
         "Transfer-Encoding: chunked\r\n" +
         "Connection: close\r\n\r\n"
+    private static let logsResponseHeader = "HTTP/1.1 200 OK\r\n" +
+        "Content-Type: application/vnd.docker.multiplexed-stream\r\n" +
+        "Transfer-Encoding: chunked\r\n" +
+        "Connection: close\r\n\r\n"
 
     private static func chunk(_ body: Data) -> Data {
         var result = Data(String(body.count, radix: 16).utf8)
@@ -197,8 +316,59 @@ public actor DockerEngine {
         return result
     }
 
+    private static func forwardAttachStdin(
+        connection: HTTPConnection,
+        selector: ContainerSelector,
+        containers: EngineContainerManager
+    ) -> Task<Void, Never> {
+        Task.detached {
+            do {
+                while let data = try connection.read() {
+                    if !data.isEmpty {
+                        // Docker's attach protocol multiplexes output only;
+                        // stdin is always forwarded as raw bytes, whether or
+                        // not the container has a TTY.
+                        try await containers.writeStdin(data, to: selector)
+                    }
+                }
+                try await containers.closeStdin(for: selector)
+            } catch {
+                // The attach peer owns the socket lifetime. A disconnect is a
+                // normal stdin close and must not turn into a second HTTP
+                // response after the connection was upgraded.
+                try? await containers.closeStdin(for: selector)
+            }
+        }
+    }
+
+    private static func forwardExecStdin(
+        connection: HTTPConnection,
+        id: ExecID,
+        containers: EngineContainerManager
+    ) -> Task<Void, Never> {
+        Task.detached {
+            do {
+                while let data = try connection.read() {
+                    if !data.isEmpty { try await containers.writeExecStdin(data, to: id) }
+                }
+                try await containers.closeExecStdin(for: id)
+            } catch {
+                try? await containers.closeExecStdin(for: id)
+            }
+        }
+    }
+
     private static func format(_ date: Date) -> String {
         date.ISO8601Format()
+    }
+}
+
+private extension ProcessOutputChunk {
+    var dockerStream: DockerLogFrame.Stream {
+        switch stream {
+        case .stdout: .stdout
+        case .stderr: .stderr
+        }
     }
 }
 
@@ -206,6 +376,35 @@ public enum DockerEngineError: Error, Sendable {
     case imageNotFound(ImageReference)
     case commandRequired(ImageReference)
     case invalidRequest
+}
+
+public enum DockerSignal: Sendable, Equatable {
+    case hangup
+    case interrupt
+    case quit
+    case kill
+    case terminate
+
+    init(_ value: String?) throws {
+        switch value?.uppercased() ?? "KILL" {
+        case "SIGHUP", "HUP", "1": self = .hangup
+        case "SIGINT", "INT", "2": self = .interrupt
+        case "SIGQUIT", "QUIT", "3": self = .quit
+        case "SIGKILL", "KILL", "9": self = .kill
+        case "SIGTERM", "TERM", "15": self = .terminate
+        default: throw DockerEngineError.invalidRequest
+        }
+    }
+
+    var rawValue: Int32 {
+        switch self {
+        case .hangup: 1
+        case .interrupt: 2
+        case .quit: 3
+        case .kill: 9
+        case .terminate: 15
+        }
+    }
 }
 
 public enum DockerEngineRoutes {
@@ -241,6 +440,25 @@ public enum DockerEngineRoutes {
         await router.registerStreaming(method: .post, path: "/containers/{id}/attach") { request, connection in
             await engine.attach(request.pathParameters["id"]!, connection: connection)
         }
+        await router.register(method: .post, path: "/containers/{id}/exec") { request in
+            do {
+                let exec = try JSONDecoder().decode(DockerExecCreateRequest.self, from: request.body)
+                return .json(status: 201, value: try await engine.createExec(request.pathParameters["id"]!, request: exec))
+            } catch { return dockerResponse(for: error) }
+        }
+        await router.registerStreaming(method: .post, path: "/exec/{id}/start") { request, connection in
+            await engine.startExec(request.pathParameters["id"]!, connection: connection)
+        }
+        await router.register(method: .get, path: "/exec/{id}/json") { request in
+            do { return .json(value: try await engine.inspectExec(request.pathParameters["id"]!)) }
+            catch { return dockerResponse(for: error) }
+        }
+        await router.register(method: .post, path: "/exec/{id}/resize") { request in
+            do {
+                try await engine.resizeExec(request.pathParameters["id"]!, size: try request.terminalSize())
+                return HTTPResponse(statusCode: 201)
+            } catch { return dockerResponse(for: error) }
+        }
         await router.register(method: .post, path: "/containers/{id}/stop") { request in
             do {
                 try await engine.stop(request.pathParameters["id"]!)
@@ -249,8 +467,30 @@ public enum DockerEngineRoutes {
                 return dockerResponse(for: error)
             }
         }
+        await router.register(method: .post, path: "/containers/{id}/kill") { request in
+            do {
+                try await engine.kill(
+                    request.pathParameters["id"]!,
+                    signal: try DockerSignal(request.queryValue(named: "signal"))
+                )
+                return HTTPResponse(statusCode: 204)
+            } catch { return dockerResponse(for: error) }
+        }
+        await router.register(method: .post, path: "/containers/{id}/resize") { request in
+            do {
+                try await engine.resize(request.pathParameters["id"]!, size: try request.terminalSize())
+                return HTTPResponse(statusCode: 201)
+            } catch { return dockerResponse(for: error) }
+        }
         await router.registerStreaming(method: .post, path: "/containers/{id}/wait") { request, connection in
             await engine.streamWait(request.pathParameters["id"]!, connection: connection)
+        }
+        await router.registerStreaming(method: .get, path: "/containers/{id}/logs") { request, connection in
+            await engine.streamLogs(
+                request.pathParameters["id"]!,
+                follow: request.boolQueryValue(named: "follow"),
+                connection: connection
+            )
         }
         await router.register(method: .delete, path: "/containers/{id}") { request in
             do {
@@ -281,6 +521,14 @@ private extension HTTPRequest {
     func boolQueryValue(named name: String) -> Bool {
         guard let value = queryValue(named: name) else { return false }
         return value == "1" || value.caseInsensitiveCompare("true") == .orderedSame
+    }
+
+    func terminalSize() throws -> RuntimeTerminalSize {
+        guard let columns = queryValue(named: "w").flatMap(UInt16.init),
+              let rows = queryValue(named: "h").flatMap(UInt16.init) else {
+            throw DockerEngineError.invalidRequest
+        }
+        return RuntimeTerminalSize(columns: columns, rows: rows)
     }
 }
 

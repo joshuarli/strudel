@@ -107,6 +107,45 @@ private actor TestRuntime: Runtime {
         return ProcessOutput(exitCode: exitCode)
     }
 
+    func outputStream(for containerID: ContainerID) async throws -> AsyncStream<ProcessOutputChunk> {
+        _ = containerID
+        return AsyncStream { $0.finish() }
+    }
+
+    func outputSnapshot(for containerID: ContainerID) async throws -> [ProcessOutputChunk] {
+        _ = containerID
+        return []
+    }
+
+    func writeStdin(_ data: Data, to containerID: ContainerID) async throws {
+        _ = data
+        _ = containerID
+    }
+
+    func closeStdin(for containerID: ContainerID) async throws {
+        _ = containerID
+    }
+
+    func signal(_ signal: Int32, to containerID: ContainerID) async throws {
+        _ = signal
+        _ = containerID
+    }
+    func resize(_ size: RuntimeTerminalSize, for containerID: ContainerID) async throws { _ = size; _ = containerID }
+
+    func prepareExec(_ specification: RuntimeExecSpecification) async throws {
+        _ = specification
+    }
+
+    func startExec(_ id: ExecID) async throws { _ = id }
+    func waitExec(_ id: ExecID) async throws -> ProcessOutput { _ = id; return ProcessOutput(exitCode: 0) }
+    func execOutputStream(for id: ExecID) async throws -> AsyncStream<ProcessOutputChunk> {
+        _ = id
+        return AsyncStream { $0.finish() }
+    }
+    func writeExecStdin(_ data: Data, to id: ExecID) async throws { _ = data; _ = id }
+    func closeExecStdin(for id: ExecID) async throws { _ = id }
+    func resizeExec(_ id: ExecID, to size: RuntimeTerminalSize) async throws { _ = id; _ = size }
+
     func stop(_ containerID: ContainerID) async throws {
         _ = containerID
         operations.append(.stop)

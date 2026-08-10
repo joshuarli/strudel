@@ -1,4 +1,5 @@
 import Containerization
+import ContainerizationOS
 import EngineModel
 import Foundation
 
@@ -12,8 +13,10 @@ public actor AppleRuntime: Runtime {
     private var manager: ContainerManager
     private var containers: [ContainerID: LinuxContainer] = [:]
     private var outputCaptures: [ContainerID: ProcessOutputCapture] = [:]
+    private var inputRelays: [ContainerID: ProcessInputRelay] = [:]
     private var preparing: Set<ContainerID> = []
     private var running: Set<ContainerID> = []
+    private var execs: [ExecID: PreparedExec] = [:]
 
     /// Creates a runtime backed directly by Containerization's VM APIs.
     ///
@@ -49,6 +52,7 @@ public actor AppleRuntime: Runtime {
         }
 
         let outputCapture = ProcessOutputCapture()
+        let inputRelay = specification.io.openStdin ? ProcessInputRelay() : nil
         preparing.insert(specification.containerID)
         defer { preparing.remove(specification.containerID) }
 
@@ -75,8 +79,10 @@ public actor AppleRuntime: Runtime {
                 config.memoryInBytes = 512 * 1_024 * 1_024
                 config.process.arguments = specification.command
                 config.process.workingDirectory = "/"
+                config.process.terminal = specification.io.terminal
+                config.process.stdin = inputRelay
                 config.process.stdout = outputCapture.stdout
-                config.process.stderr = outputCapture.stderr
+                config.process.stderr = specification.io.terminal ? nil : outputCapture.stderr
             }
         } catch {
             // `ContainerManager.create` allocates this directory before it
@@ -91,6 +97,7 @@ public actor AppleRuntime: Runtime {
         self.manager = manager
         containers[specification.containerID] = container
         outputCaptures[specification.containerID] = outputCapture
+        inputRelays[specification.containerID] = inputRelay
     }
 
     /// Pulls exactly the native ARM64 platform into the shared OCI store.
@@ -137,6 +144,115 @@ public actor AppleRuntime: Runtime {
         return outputCapture.output(exitCode: exitStatus.exitCode)
     }
 
+    public func outputStream(for containerID: ContainerID) throws -> AsyncStream<ProcessOutputChunk> {
+        guard let outputCapture = outputCaptures[containerID] else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        return outputCapture.stream()
+    }
+
+    public func outputSnapshot(for containerID: ContainerID) throws -> [ProcessOutputChunk] {
+        guard let outputCapture = outputCaptures[containerID] else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        return outputCapture.snapshot()
+    }
+
+    public func writeStdin(_ data: Data, to containerID: ContainerID) throws {
+        guard let inputRelay = inputRelays[containerID] else {
+            throw AppleRuntimeError.stdinUnavailable(containerID)
+        }
+        inputRelay.write(data)
+    }
+
+    public func closeStdin(for containerID: ContainerID) throws {
+        guard let inputRelay = inputRelays[containerID] else {
+            throw AppleRuntimeError.stdinUnavailable(containerID)
+        }
+        inputRelay.finish()
+    }
+
+    public func signal(_ signal: Int32, to containerID: ContainerID) async throws {
+        guard let container = containers[containerID], running.contains(containerID) else {
+            throw RuntimeError.containerNotFound(containerID)
+        }
+        try await container.kill(Signal(rawValue: signal))
+    }
+
+    public func resize(_ size: RuntimeTerminalSize, for containerID: ContainerID) async throws {
+        guard let container = containers[containerID] else { throw RuntimeError.containerNotFound(containerID) }
+        try await container.resize(to: Terminal.Size(width: size.columns, height: size.rows))
+    }
+
+    public func prepareExec(_ specification: RuntimeExecSpecification) async throws {
+        guard !specification.command.isEmpty else {
+            throw AppleRuntimeError.emptyCommand
+        }
+        guard execs[specification.id] == nil else {
+            throw RuntimeError.duplicateContainer(specification.containerID)
+        }
+        guard let container = containers[specification.containerID], running.contains(specification.containerID) else {
+            throw RuntimeError.containerNotFound(specification.containerID)
+        }
+        let output = ProcessOutputCapture()
+        let input = specification.io.openStdin ? ProcessInputRelay() : nil
+        let process = try await container.exec(specification.id.rawValue) { config in
+            config.arguments = specification.command
+            config.workingDirectory = "/"
+            config.terminal = specification.io.terminal
+            config.stdin = input
+            config.stdout = output.stdout
+            config.stderr = specification.io.terminal ? nil : output.stderr
+        }
+        execs[specification.id] = PreparedExec(
+            containerID: specification.containerID,
+            process: process,
+            output: output,
+            input: input
+        )
+    }
+
+    public func startExec(_ id: ExecID) async throws {
+        guard let exec = execs[id] else {
+            throw RuntimeError.containerNotFound(ContainerID(id.rawValue))
+        }
+        try await exec.process.start()
+    }
+
+    public func waitExec(_ id: ExecID) async throws -> ProcessOutput {
+        guard let exec = execs[id] else {
+            throw RuntimeError.containerNotFound(ContainerID(id.rawValue))
+        }
+        let exitStatus = try await exec.process.wait()
+        return exec.output.output(exitCode: exitStatus.exitCode)
+    }
+
+    public func execOutputStream(for id: ExecID) throws -> AsyncStream<ProcessOutputChunk> {
+        guard let exec = execs[id] else {
+            throw RuntimeError.containerNotFound(ContainerID(id.rawValue))
+        }
+        return exec.output.stream()
+    }
+
+    public func writeExecStdin(_ data: Data, to id: ExecID) throws {
+        guard let input = execs[id]?.input else {
+            throw AppleRuntimeError.stdinUnavailable(ContainerID(id.rawValue))
+        }
+        input.write(data)
+    }
+
+    public func closeExecStdin(for id: ExecID) throws {
+        guard let input = execs[id]?.input else {
+            throw AppleRuntimeError.stdinUnavailable(ContainerID(id.rawValue))
+        }
+        input.finish()
+    }
+
+    public func resizeExec(_ id: ExecID, to size: RuntimeTerminalSize) async throws {
+        guard let exec = execs[id] else { throw RuntimeError.containerNotFound(ContainerID(id.rawValue)) }
+        try await exec.process.resize(to: Terminal.Size(width: size.columns, height: size.rows))
+    }
+
     public func destroy(_ containerID: ContainerID) async throws {
         guard let container = containers[containerID] else {
             throw RuntimeError.containerNotFound(containerID)
@@ -148,6 +264,8 @@ public actor AppleRuntime: Runtime {
         try manager.delete(containerID.rawValue)
         containers.removeValue(forKey: containerID)
         outputCaptures.removeValue(forKey: containerID)
+        inputRelays.removeValue(forKey: containerID)?.finish()
+        execs = execs.filter { $0.value.containerID != containerID }
     }
 
     /// Runs a process to completion, returns its captured output, and removes
@@ -170,40 +288,148 @@ public actor AppleRuntime: Runtime {
     }
 }
 
+private struct PreparedExec {
+    let containerID: ContainerID
+    let process: LinuxProcess
+    let output: ProcessOutputCapture
+    let input: ProcessInputRelay?
+}
+
 public enum AppleRuntimeError: Error, Equatable, Sendable {
     case kernelNotFound(URL)
     case emptyCommand
+    case stdinUnavailable(ContainerID)
 }
 
 /// Synchronous `Writer` callbacks originate in Containerization's I/O relay,
 /// outside the runtime actor. The lock makes the boundary explicit and lets the
 /// actor read stdout/stderr only after `LinuxContainer.wait()` reports exit.
 private final class ProcessOutputCapture: @unchecked Sendable {
-    let stdout = LockedWriter()
-    let stderr = LockedWriter()
+    private let relay = ProcessOutputRelay()
+    lazy var stdout = LockedWriter(stream: .stdout, relay: relay)
+    lazy var stderr = LockedWriter(stream: .stderr, relay: relay)
 
     func output(exitCode: Int32) -> ProcessOutput {
-        ProcessOutput(
-            stdout: stdout.data,
-            stderr: stderr.data,
+        let result = ProcessOutput(
+            stdout: relay.data(for: .stdout),
+            stderr: relay.data(for: .stderr),
             exitCode: exitCode
         )
+        relay.finish()
+        return result
+    }
+
+    func stream() -> AsyncStream<ProcessOutputChunk> {
+        relay.stream()
+    }
+
+    func snapshot() -> [ProcessOutputChunk] {
+        relay.snapshot()
+    }
+
+}
+
+private final class ProcessOutputRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stdout = Data()
+    private var stderr = Data()
+    private var chunks: [ProcessOutputChunk] = []
+    private var continuations: [UUID: AsyncStream<ProcessOutputChunk>.Continuation] = [:]
+    private var finished = false
+
+    func append(_ chunk: ProcessOutputChunk) {
+        let subscribers = lock.withLock { () -> [AsyncStream<ProcessOutputChunk>.Continuation] in
+            switch chunk.stream {
+            case .stdout: stdout.append(chunk.data)
+            case .stderr: stderr.append(chunk.data)
+            }
+            chunks.append(chunk)
+            return Array(continuations.values)
+        }
+        for subscriber in subscribers {
+            subscriber.yield(chunk)
+        }
+    }
+
+    func data(for stream: ProcessOutputStream) -> Data {
+        lock.withLock {
+            switch stream {
+            case .stdout: stdout
+            case .stderr: stderr
+            }
+        }
+    }
+
+    func snapshot() -> [ProcessOutputChunk] {
+        lock.withLock { chunks }
+    }
+
+    func stream() -> AsyncStream<ProcessOutputChunk> {
+        let identifier = UUID()
+        return AsyncStream { continuation in
+            let alreadyFinished = lock.withLock { () -> Bool in
+                if !stdout.isEmpty {
+                    continuation.yield(ProcessOutputChunk(stream: .stdout, data: stdout))
+                }
+                if !stderr.isEmpty {
+                    continuation.yield(ProcessOutputChunk(stream: .stderr, data: stderr))
+                }
+                if !finished {
+                    continuations[identifier] = continuation
+                }
+                return finished
+            }
+            if alreadyFinished {
+                continuation.finish()
+            }
+            continuation.onTermination = { [weak self] _ in
+                _ = self?.lock.withLock {
+                    self?.continuations.removeValue(forKey: identifier)
+                }
+            }
+        }
+    }
+
+    func finish() {
+        let subscribers = lock.withLock { () -> [AsyncStream<ProcessOutputChunk>.Continuation] in
+            finished = true
+            defer { continuations.removeAll() }
+            return Array(continuations.values)
+        }
+        for subscriber in subscribers {
+            subscriber.finish()
+        }
     }
 }
 
 private final class LockedWriter: Writer, @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage = Data()
+    private let stream: ProcessOutputStream
+    private let relay: ProcessOutputRelay
 
-    var data: Data {
-        lock.withLock { storage }
+    init(stream: ProcessOutputStream, relay: ProcessOutputRelay) {
+        self.stream = stream
+        self.relay = relay
     }
 
     func write(_ data: Data) throws {
-        lock.withLock {
-            storage.append(data)
-        }
+        relay.append(ProcessOutputChunk(stream: stream, data: data))
     }
 
     func close() throws {}
+}
+
+private final class ProcessInputRelay: ReaderStream, @unchecked Sendable {
+    private let streamAndContinuation = AsyncStream<Data>.makeStream()
+
+    func stream() -> AsyncStream<Data> {
+        streamAndContinuation.stream
+    }
+
+    func write(_ data: Data) {
+        streamAndContinuation.continuation.yield(data)
+    }
+
+    func finish() {
+        streamAndContinuation.continuation.finish()
+    }
 }

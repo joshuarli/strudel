@@ -55,6 +55,7 @@ let package = Package(
             dependencies: [
                 "EngineModel",
                 .product(name: "Containerization", package: "containerization"),
+                .product(name: "ContainerizationOS", package: "containerization"),
             ],
             path: "Sources/Runtime",
             swiftSettings: swift6Settings + releaseSettings

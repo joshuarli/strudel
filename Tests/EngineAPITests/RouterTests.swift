@@ -78,6 +78,17 @@ func requestSeparatesRouteQueryAndJSONBody() throws {
 }
 
 @Test
+func requestSeparatesHijackedBytesFromTheDeclaredHTTPBody() throws {
+    let raw = "POST /v1.54/containers/example/attach HTTP/1.1\r\n" +
+        "Host: docker\r\n" +
+        "Content-Length: 0\r\n\r\nstdin"
+    let request = try HTTPRequest(rawData: Data(raw.utf8))
+
+    #expect(request.body.isEmpty)
+    #expect(request.trailingData == Data("stdin".utf8))
+}
+
+@Test
 func routerBindsNamedPathParameters() async {
     let router = Router()
     await router.register(method: .post, path: "/containers/{id}/start") { request in

@@ -7,11 +7,24 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let image: String
     public let command: [String]?
     public let entrypoint: [String]?
+    public let tty: Bool
+    public let openStdin: Bool
 
     enum CodingKeys: String, CodingKey {
         case image = "Image"
         case command = "Cmd"
         case entrypoint = "Entrypoint"
+        case tty = "Tty"
+        case openStdin = "OpenStdin"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        image = try values.decode(String.self, forKey: .image)
+        command = try values.decodeIfPresent([String].self, forKey: .command)
+        entrypoint = try values.decodeIfPresent([String].self, forKey: .entrypoint)
+        tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
+        openStdin = try values.decodeIfPresent(Bool.self, forKey: .openStdin) ?? false
     }
 }
 
@@ -169,5 +182,69 @@ public struct DockerContainerWaitResponse: Encodable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case statusCode = "StatusCode"
+    }
+}
+
+public struct DockerExecCreateRequest: Decodable, Sendable {
+    public let command: [String]
+    public let attachStdin: Bool
+    public let tty: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case command = "Cmd"
+        case attachStdin = "AttachStdin"
+        case tty = "Tty"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        command = try values.decode([String].self, forKey: .command)
+        attachStdin = try values.decodeIfPresent(Bool.self, forKey: .attachStdin) ?? false
+        tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
+    }
+}
+
+public struct DockerExecCreateResponse: Encodable, Sendable {
+    public let id: String
+    public init(id: String) { self.id = id }
+    enum CodingKeys: String, CodingKey { case id = "Id" }
+}
+
+public struct DockerExecInspection: Encodable, Sendable {
+    public let id: String
+    public let running: Bool
+    public let exitCode: Int32
+    public let processConfig: DockerExecProcessConfig
+
+    public init(id: String, running: Bool, exitCode: Int32, processConfig: DockerExecProcessConfig) {
+        self.id = id
+        self.running = running
+        self.exitCode = exitCode
+        self.processConfig = processConfig
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id = "ID"
+        case running = "Running"
+        case exitCode = "ExitCode"
+        case processConfig = "ProcessConfig"
+    }
+}
+
+public struct DockerExecProcessConfig: Encodable, Sendable {
+    public let entrypoint: String
+    public let arguments: [String]
+    public let tty: Bool
+
+    public init(entrypoint: String, arguments: [String], tty: Bool) {
+        self.entrypoint = entrypoint
+        self.arguments = arguments
+        self.tty = tty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case entrypoint = "entrypoint"
+        case arguments = "arguments"
+        case tty = "tty"
     }
 }

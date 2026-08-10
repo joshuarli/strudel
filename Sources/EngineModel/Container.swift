@@ -62,6 +62,19 @@ public enum ContainerLifecycleState: String, Codable, Sendable {
     case dead
 }
 
+/// The process I/O contract requested at container creation. Keeping it in the
+/// record prevents attach, inspect, and the native runtime from independently
+/// inferring terminal behavior from unrelated request flags.
+public struct ContainerIOConfiguration: Codable, Equatable, Sendable {
+    public let terminal: Bool
+    public let openStdin: Bool
+
+    public init(terminal: Bool = false, openStdin: Bool = false) {
+        self.terminal = terminal
+        self.openStdin = openStdin
+    }
+}
+
 public enum ContainerStateTransitionError: Error, Equatable, Sendable {
     case cannotStart(ContainerLifecycleState)
     case cannotExit(ContainerLifecycleState)
@@ -76,6 +89,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
     public let name: ContainerName
     public let image: ImageReference
     public let command: [String]
+    public let io: ContainerIOConfiguration
     public var state: ContainerLifecycleState
     public let createdAt: Date
     public private(set) var startedAt: Date?
@@ -87,6 +101,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         name: ContainerName,
         image: ImageReference,
         command: [String],
+        io: ContainerIOConfiguration = ContainerIOConfiguration(),
         state: ContainerLifecycleState = .created,
         createdAt: Date = .now,
         startedAt: Date? = nil,
@@ -100,6 +115,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         self.name = name
         self.image = image
         self.command = command
+        self.io = io
         self.state = state
         self.createdAt = createdAt
         self.startedAt = startedAt
@@ -168,6 +184,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         case name
         case image
         case command
+        case io
         case state
         case createdAt
         case startedAt
@@ -182,6 +199,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
             name: values.decode(ContainerName.self, forKey: .name),
             image: values.decode(ImageReference.self, forKey: .image),
             command: values.decode([String].self, forKey: .command),
+            io: try values.decodeIfPresent(ContainerIOConfiguration.self, forKey: .io) ?? ContainerIOConfiguration(),
             state: values.decode(ContainerLifecycleState.self, forKey: .state),
             createdAt: values.decode(Date.self, forKey: .createdAt),
             startedAt: values.decodeIfPresent(Date.self, forKey: .startedAt),

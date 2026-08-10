@@ -1,5 +1,20 @@
 import Foundation
 
+public enum ProcessOutputStream: Sendable, Equatable {
+    case stdout
+    case stderr
+}
+
+public struct ProcessOutputChunk: Sendable, Equatable {
+    public let stream: ProcessOutputStream
+    public let data: Data
+
+    public init(stream: ProcessOutputStream, data: Data) {
+        self.stream = stream
+        self.data = data
+    }
+}
+
 public struct ProcessOutput: Sendable, Equatable {
     public let stdout: Data
     public let stderr: Data

@@ -1,21 +1,62 @@
 import EngineModel
+import Foundation
 
 public struct RuntimeSpecification: Sendable, Equatable {
     public let containerID: ContainerID
     public let image: ImageReference
     public let command: [String]
+    public let io: ContainerIOConfiguration
 
-    public init(containerID: ContainerID, image: ImageReference, command: [String]) {
+    public init(
+        containerID: ContainerID,
+        image: ImageReference,
+        command: [String],
+        io: ContainerIOConfiguration = ContainerIOConfiguration()
+    ) {
         self.containerID = containerID
         self.image = image
         self.command = command
+        self.io = io
     }
+}
+
+public struct RuntimeExecSpecification: Sendable, Equatable {
+    public let id: ExecID
+    public let containerID: ContainerID
+    public let command: [String]
+    public let io: ContainerIOConfiguration
+
+    public init(id: ExecID, containerID: ContainerID, command: [String], io: ContainerIOConfiguration) {
+        self.id = id
+        self.containerID = containerID
+        self.command = command
+        self.io = io
+    }
+}
+
+public struct RuntimeTerminalSize: Sendable, Equatable {
+    public let columns: UInt16
+    public let rows: UInt16
+    public init(columns: UInt16, rows: UInt16) { self.columns = columns; self.rows = rows }
 }
 
 public protocol Runtime: Sendable {
     func prepare(_ specification: RuntimeSpecification) async throws
     func start(_ containerID: ContainerID) async throws
     func wait(_ containerID: ContainerID) async throws -> ProcessOutput
+    func outputSnapshot(for containerID: ContainerID) async throws -> [ProcessOutputChunk]
+    func outputStream(for containerID: ContainerID) async throws -> AsyncStream<ProcessOutputChunk>
+    func writeStdin(_ data: Data, to containerID: ContainerID) async throws
+    func closeStdin(for containerID: ContainerID) async throws
+    func signal(_ signal: Int32, to containerID: ContainerID) async throws
+    func resize(_ size: RuntimeTerminalSize, for containerID: ContainerID) async throws
+    func prepareExec(_ specification: RuntimeExecSpecification) async throws
+    func startExec(_ id: ExecID) async throws
+    func waitExec(_ id: ExecID) async throws -> ProcessOutput
+    func execOutputStream(for id: ExecID) async throws -> AsyncStream<ProcessOutputChunk>
+    func writeExecStdin(_ data: Data, to id: ExecID) async throws
+    func closeExecStdin(for id: ExecID) async throws
+    func resizeExec(_ id: ExecID, to size: RuntimeTerminalSize) async throws
     func stop(_ containerID: ContainerID) async throws
     func destroy(_ containerID: ContainerID) async throws
 }

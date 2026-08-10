@@ -27,6 +27,9 @@ public struct HTTPRequest: Sendable, Equatable {
     public let path: String
     public let headers: [String: String]
     public let body: Data
+    /// Bytes read from the socket after this request's declared body. These
+    /// belong to a hijacked stream, not the HTTP request itself.
+    public let trailingData: Data
     public let queryItems: [HTTPQueryItem]
     public let pathParameters: [String: String]
 
@@ -36,6 +39,7 @@ public struct HTTPRequest: Sendable, Equatable {
         self.path = target.path
         self.headers = headers
         self.body = body
+        self.trailingData = Data()
         self.queryItems = target.queryItems
         self.pathParameters = [:]
     }
@@ -69,8 +73,20 @@ public struct HTTPRequest: Sendable, Equatable {
         }
 
         let bodyOffset = headerSection.utf8.count + 4
-        let body = bodyOffset <= rawData.count ? rawData.dropFirst(bodyOffset) : Data()
-        self.init(method: method, path: requestParts[1], headers: headers, body: Data(body))
+        let declaredLength = Int(headers["content-length"] ?? "0") ?? 0
+        let bodyEnd = min(rawData.count, bodyOffset + declaredLength)
+        let body = bodyOffset <= rawData.count ? rawData[bodyOffset..<bodyEnd] : Data()
+        let trailingData = bodyEnd < rawData.count ? rawData[bodyEnd...] : Data()
+        let target = Self.parseTarget(requestParts[1])
+        self.init(
+            method: method,
+            path: target.path,
+            headers: headers,
+            body: Data(body),
+            queryItems: target.queryItems,
+            pathParameters: [:],
+            trailingData: Data(trailingData)
+        )
     }
 
     private init(
@@ -79,12 +95,14 @@ public struct HTTPRequest: Sendable, Equatable {
         headers: [String: String],
         body: Data,
         queryItems: [HTTPQueryItem],
-        pathParameters: [String: String]
+        pathParameters: [String: String],
+        trailingData: Data = Data()
     ) {
         self.method = method
         self.path = path
         self.headers = headers
         self.body = body
+        self.trailingData = trailingData
         self.queryItems = queryItems
         self.pathParameters = pathParameters
     }
@@ -96,7 +114,8 @@ public struct HTTPRequest: Sendable, Equatable {
             headers: headers,
             body: body,
             queryItems: queryItems,
-            pathParameters: pathParameters
+            pathParameters: pathParameters,
+            trailingData: trailingData
         )
     }
 

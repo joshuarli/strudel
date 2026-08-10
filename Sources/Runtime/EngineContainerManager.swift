@@ -13,6 +13,7 @@ public actor EngineContainerManager {
     private var exitObservers: [ContainerID: Task<Void, Never>] = [:]
     private var completedOutput: [ContainerID: ProcessOutput] = [:]
     private var outputWaiters: [ContainerID: [CheckedContinuation<ProcessOutput, Error>]] = [:]
+    private var execs: [ExecID: ManagedExec] = [:]
 
     public init(runtime: any Runtime) {
         self.runtime = runtime
@@ -22,7 +23,8 @@ public actor EngineContainerManager {
         id: ContainerID,
         name: ContainerName,
         image: ImageReference,
-        command: [String]
+        command: [String],
+        io: ContainerIOConfiguration = ContainerIOConfiguration()
     ) async throws -> ContainerRecord {
         guard records[id] == nil else {
             throw EngineContainerManagerError.duplicateID(id)
@@ -31,9 +33,9 @@ public actor EngineContainerManager {
             throw EngineContainerManagerError.duplicateName(name)
         }
 
-        let record = try ContainerRecord(id: id, name: name, image: image, command: command)
+        let record = try ContainerRecord(id: id, name: name, image: image, command: command, io: io)
         try await runtime.prepare(
-            RuntimeSpecification(containerID: id, image: image, command: command)
+            RuntimeSpecification(containerID: id, image: image, command: command, io: io)
         )
         records[id] = record
         identifiersByName[name] = id
@@ -149,6 +151,105 @@ public actor EngineContainerManager {
         }
     }
 
+    /// Returns the native process output stream, including output emitted before
+    /// subscription. The runtime owns the writer boundary; this actor owns
+    /// Docker selector resolution and prevents routes from bypassing it.
+    public func outputStream(for selector: ContainerSelector) async throws -> AsyncStream<ProcessOutputChunk> {
+        let id = try resolve(selector)
+        return try await runtime.outputStream(for: id)
+    }
+
+    public func outputSnapshot(for selector: ContainerSelector) async throws -> [ProcessOutputChunk] {
+        let id = try resolve(selector)
+        return try await runtime.outputSnapshot(for: id)
+    }
+
+    public func writeStdin(_ data: Data, to selector: ContainerSelector) async throws {
+        let id = try resolve(selector)
+        try await runtime.writeStdin(data, to: id)
+    }
+
+    public func closeStdin(for selector: ContainerSelector) async throws {
+        let id = try resolve(selector)
+        try await runtime.closeStdin(for: id)
+    }
+
+    public func signal(_ signal: Int32, to selector: ContainerSelector) async throws {
+        let id = try resolve(selector)
+        guard records[id]?.state == .running else {
+            throw EngineContainerManagerError.notRunning(id, state: records[id]?.state ?? .dead)
+        }
+        try await runtime.signal(signal, to: id)
+    }
+
+    public func resize(_ size: RuntimeTerminalSize, for selector: ContainerSelector) async throws {
+        try await runtime.resize(size, for: resolve(selector))
+    }
+
+    public func ioConfiguration(for selector: ContainerSelector) throws -> ContainerIOConfiguration {
+        let id = try resolve(selector)
+        guard let record = records[id] else {
+            throw EngineContainerManagerError.notFound(selector)
+        }
+        return record.io
+    }
+
+    public func createExec(
+        id: ExecID,
+        in selector: ContainerSelector,
+        command: [String],
+        io: ContainerIOConfiguration
+    ) async throws {
+        let containerID = try resolve(selector)
+        guard records[containerID]?.state == .running else {
+            throw EngineContainerManagerError.notRunning(containerID, state: records[containerID]?.state ?? .dead)
+        }
+        guard execs[id] == nil else {
+            throw EngineContainerManagerError.duplicateExec(id)
+        }
+        try await runtime.prepareExec(RuntimeExecSpecification(id: id, containerID: containerID, command: command, io: io))
+        execs[id] = ManagedExec(containerID: containerID, command: command, io: io, state: .created, exitCode: nil)
+    }
+
+    public func startExec(_ id: ExecID) async throws {
+        guard var exec = execs[id] else { throw EngineContainerManagerError.execNotFound(id) }
+        guard exec.state == .created else { throw EngineContainerManagerError.execNotStartable(id) }
+        try await runtime.startExec(id)
+        exec.state = .running
+        execs[id] = exec
+        observeExecExit(id)
+    }
+
+    public func execIOConfiguration(for id: ExecID) throws -> ContainerIOConfiguration {
+        guard let exec = execs[id] else { throw EngineContainerManagerError.execNotFound(id) }
+        return exec.io
+    }
+
+    public func execOutputStream(for id: ExecID) async throws -> AsyncStream<ProcessOutputChunk> {
+        guard execs[id] != nil else { throw EngineContainerManagerError.execNotFound(id) }
+        return try await runtime.execOutputStream(for: id)
+    }
+
+    public func writeExecStdin(_ data: Data, to id: ExecID) async throws {
+        guard execs[id] != nil else { throw EngineContainerManagerError.execNotFound(id) }
+        try await runtime.writeExecStdin(data, to: id)
+    }
+
+    public func closeExecStdin(for id: ExecID) async throws {
+        guard execs[id] != nil else { throw EngineContainerManagerError.execNotFound(id) }
+        try await runtime.closeExecStdin(for: id)
+    }
+
+    public func resizeExec(_ id: ExecID, to size: RuntimeTerminalSize) async throws {
+        guard execs[id] != nil else { throw EngineContainerManagerError.execNotFound(id) }
+        try await runtime.resizeExec(id, to: size)
+    }
+
+    public func inspectExec(_ id: ExecID) throws -> ManagedExecInspection {
+        guard let exec = execs[id] else { throw EngineContainerManagerError.execNotFound(id) }
+        return ManagedExecInspection(id: id, command: exec.command, io: exec.io, running: exec.state == .running, exitCode: exec.exitCode)
+    }
+
     private func resolve(_ selector: ContainerSelector) throws -> ContainerID {
         switch selector {
         case .id(let id):
@@ -205,6 +306,38 @@ public actor EngineContainerManager {
         try? record.markDead()
         records[id] = record
     }
+
+    private func observeExecExit(_ id: ExecID) {
+        let runtime = runtime
+        Task { [weak self] in
+            let output = try? await runtime.waitExec(id)
+            await self?.recordExecExit(id, output: output)
+        }
+    }
+
+    private func recordExecExit(_ id: ExecID, output: ProcessOutput?) {
+        guard var exec = execs[id] else { return }
+        exec.state = .exited
+        exec.exitCode = output?.exitCode
+        execs[id] = exec
+    }
+}
+
+private struct ManagedExec: Sendable {
+    enum State: Sendable { case created, running, exited }
+    let containerID: ContainerID
+    let command: [String]
+    let io: ContainerIOConfiguration
+    var state: State
+    var exitCode: Int32?
+}
+
+public struct ManagedExecInspection: Sendable, Equatable {
+    public let id: ExecID
+    public let command: [String]
+    public let io: ContainerIOConfiguration
+    public let running: Bool
+    public let exitCode: Int32?
 }
 
 public enum EngineContainerManagerError: Error, Equatable, Sendable {
@@ -214,4 +347,7 @@ public enum EngineContainerManagerError: Error, Equatable, Sendable {
     case notRunning(ContainerID, state: ContainerLifecycleState)
     case runningContainerCannotBeRemoved(ContainerID)
     case ambiguousIDPrefix(String)
+    case duplicateExec(ExecID)
+    case execNotFound(ExecID)
+    case execNotStartable(ExecID)
 }
