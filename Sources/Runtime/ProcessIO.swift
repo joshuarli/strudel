@@ -8,10 +8,12 @@ public enum ProcessOutputStream: Sendable, Equatable {
 public struct ProcessOutputChunk: Sendable, Equatable {
     public let stream: ProcessOutputStream
     public let data: Data
+    public let timestamp: Date
 
-    public init(stream: ProcessOutputStream, data: Data) {
+    public init(stream: ProcessOutputStream, data: Data, timestamp: Date = .now) {
         self.stream = stream
         self.data = data
+        self.timestamp = timestamp
     }
 }
 

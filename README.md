@@ -58,6 +58,13 @@ The Engine does not expose Containerization implementation types as its public
 contract. Typed values in `EngineModel`, `Runtime`, and `EngineAPI` are the
 boundaries between those planes.
 
+The durable contract follows one direction: Docker JSON is decoded into
+`EngineAPI` types, validated and normalized into `EngineModel` records, then
+translated into a `RuntimeSpecification`. `ContainerRecord` persists the
+normalized create-time resources and isolation settings, so recovery cannot
+silently recreate a container with different VM properties. `AppleRuntime`
+owns the final translation to Containerization's Linux/OCI configuration.
+
 ### Request flow
 
 1. A Docker client connects to the Unix socket.
@@ -138,18 +145,18 @@ socket framing, path safety, network allocation, and cleanup behavior.
 
 ### Coverage and performance boundaries
 
-The current suite has 73 fast tests. It is strong at contract and failure
+The current suite has 84 fast tests. It is strong at contract and failure
 coverage, but it is not yet a complete Docker compatibility matrix:
 
 | Area | Automated coverage today | Remaining practical gap |
 | --- | --- | --- |
-| Docker API/model | Typed requests/responses, versioning, routing, errors, labels, network settings, log frames | More endpoint combinations and client-version matrix |
-| Engine lifecycle | Container state transitions, recovery, selector resolution, fake-runtime I/O delegation | More concurrent clients and restart/crash scenarios |
-| State/network/volumes | Atomic recovery, path safety, IPv4/IPAM, aliases, local volumes, bind mounts | Long-running and contention tests |
+| Docker API/model | Typed requests/responses, versioning, routing, errors, labels, network settings, resource/isolation decoding, update semantics, log query parsing, log frames | More endpoint combinations and client-version matrix |
+| Engine lifecycle | Container state transitions, recovery, selector resolution, fake-runtime I/O delegation, restart policy retry limits, restarting inspection state | More concurrent clients and crash/recovery event scenarios |
+| State/network/volumes | Atomic recovery, path safety, IPv4/IPAM ranges and reservations, aliases, local volumes, bind mounts, tmpfs options | Long-running and contention tests |
 | Images/build | Docker archive import, gzip layers, image-reference/auth validation, BuildKit validation/manager lifecycle | Real registry pulls and BuildKit execution are live checks |
 | Runtime | Protocol-level fake-runtime tests | Kernel-backed Apple Containerization runs are live checks |
 | Compose | Compose labels/network-settings contracts and a live smoke fixture | No automated Compose version/feature matrix in `swift test` |
-| Logs | Captured snapshot/stream delegation and Docker multiplex framing | End-to-end HTTP log streaming is exercised by the live benchmark |
+| Logs | Snapshot/stream delegation, stdout/stderr selection, tail, timestamps, since/until, follow backlog filtering, `json-file`/`none`, and Docker multiplex framing | More client-specific framing and log rotation cases |
 
 The practical implication is that `swift test` is a regression suite for
 contracts, not proof of Docker Desktop compatibility. The real kernel,
@@ -167,20 +174,25 @@ make profile                           # Time Profiler trace + API benchmark
 make profile PROFILE_TEMPLATE=Allocations PROFILE_SECONDS=30
 ```
 
-`make benchmark` uses `/usr/bin/time -l` and reports wall time, CPU time, and
-peak resident memory for an image pull, Docker API version, volume creation,
-container preparation/start/exec/logs/stop/remove, and a small real Compose
-`up --build`, `ps`, `exec`, `logs`, and `down -v` flow. The default pull target
+`make benchmark` uses `/usr/bin/time -l` and reports wall time and peak
+resident memory for an image pull, Docker API version, volume creation,
+container preparation/start/inspect/stats/exec/logs/stop/remove, and a small
+real Compose `up --build`, `ps`, `exec`, `logs`, and `down -v` flow. The
+fixture exercises memory, CPU, read-only rootfs, tmpfs, named-volume writes,
+and logs. Set `COMPOSE_SCALE=10` or `COMPOSE_SCALE=50` when measuring service
+fan-out. The default pull target
 is `alpine:3.20`; set `BENCHMARK_PULL=0` to isolate orchestration from registry
 and image-store work. `make benchmark-native` times the direct
 Containerization spike as a baseline, though it is not perfectly apples to
 apples because the spike includes its own image-store lookup/pull path.
 
-`Benchmarks/baseline.md` records the checked-in reference run, including the
+`Benchmarks/baseline.md` and `Benchmarks/baseline.csv` record the checked-in reference run, including the
 host/tool versions, measured operations, and the distinction between CLI
 process memory and Strudel daemon memory. Repeat the same command on the same
 class of host before comparing changes; network, image-cache, guest startup,
-and BuildKit cache state can dominate cold timings.
+and BuildKit cache state can dominate cold timings. Pass
+`RESULTS_FILE=Benchmarks/runs/local.csv` to retain a machine-readable run;
+generated run files are intentionally not baseline artifacts unless reviewed.
 
 `make profile` attaches Xcode Instruments' `Time Profiler` to the running
 Strudel process while it runs the Docker lifecycle benchmark. Use the
@@ -240,15 +252,35 @@ bridge-style networks therefore have logical Engine state plus a native NAT
 interface when a container is prepared.
 
 Implemented network behavior includes IPv4 allocation, aliases, container
-network inspection, service-discovery records, and loopback-only TCP port
-publication through `PortForwarder`. UDP publication and non-loopback host
-bindings are rejected explicitly. Docker network modes or features that do
-not map to this data plane are rejected before creating state.
+network inspection, service-discovery records, IPAM allocation ranges and
+auxiliary reservations, and loopback-only TCP port publication through
+`PortForwarder`. UDP publication and non-loopback host bindings are rejected
+explicitly. Docker network modes or features that do not map to this data plane
+are rejected before creating state.
 
 Mount parsing belongs to the Engine. `RuntimeMount` is the narrow handoff to
 Containerization. The local volume driver and validated host bind mounts are
-supported; native runtime code never derives a host path from an unvalidated
-Docker string.
+supported, as are Docker tmpfs mounts with options such as size, mode, and
+read-only state; native runtime code never derives a host path from an
+unvalidated Docker string.
+
+### Resources, isolation, and lifecycle
+
+Positive Docker `Memory` is applied as the Apple VM memory allocation. Missing,
+zero, or negative memory preserves Containerization's native default; it does
+not pretend that Apple VMs have an unlimited-memory mode. Positive `NanoCpus`
+is validated against host capacity and floors to at least one whole vCPU, so a
+fractional Docker CPU request is an explicit VM provisioning approximation.
+These create-time resources are immutable after preparation.
+
+The supported create-time isolation subset is read-only rootfs, `/dev/shm`
+size, tmpfs, sysctls, capability add/drop, `no-new-privileges`, init process,
+DNS settings, extra hosts, and local bind/named volumes. `json-file` and
+`none` are the supported log drivers. Docker restart policies (`no`, `always`,
+`unless-stopped`, and `on-failure`) are persisted and enforced by the Engine;
+`/containers/{id}/update` changes restart policy, while fixed VM resources are
+rejected or returned as explicit warnings rather than being silently changed.
+Automatic restart attempts are visible as Docker `restarting` state.
 
 ## In scope
 
@@ -261,6 +293,9 @@ The current project targets this usable slice:
 - Container create/start/stop/restart/remove, logs, attach/streaming I/O,
   stdin, exec, TTY resize, health metadata, recovery metadata, and native
   statistics where Containerization provides the counters.
+- Create-time memory and whole-vCPU provisioning, read-only rootfs, shm/tmpfs,
+  sysctls, capabilities, no-new-privileges, init, DNS/hosts, restart policies,
+  and explicit update responses for immutable VM resources.
 - Local named volumes, safe bind mounts, logical bridge-style IPv4 networks,
   aliases, network inspection, and loopback TCP publication.
 - A dedicated rootless ARM64 BuildKit guest with a remote Buildx endpoint,
@@ -297,6 +332,12 @@ These boundaries are part of the current contract, not hidden fallbacks:
   unsupported image filters/delete options, shared-size image reporting, and
   `/build/prune`. The BuildKit cache is owned by its guest and is not silently
   discarded by the Engine.
+- Docker memory swap/reservation, CPU period/quota/shares/cpuset, pids,
+  blkio, realtime, swappiness, OOM controls, and post-create VM resource
+  resizing. Apple Container exposes VM resources rather than Linux cgroup
+  controls, so these fields are rejected explicitly.
+- Log drivers other than `json-file` and `none`; daemon-wide log rotation and
+  external logging backends are outside the native capture contract.
 - A transparent default Buildx/Compose builder. A fresh Docker CLI's default
   `docker-container` builder attempts to bootstrap its own BuildKit image. Use
   Strudel's already-running remote endpoint until a dedicated transparent

@@ -147,6 +147,9 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
     public let id: NetworkID
     public let name: NetworkName
     public let subnet: IPv4Subnet
+    public let allocationSubnet: IPv4Subnet?
+    public let reservedAddresses: Set<IPv4Address>
+    public let auxiliaryAddresses: [String: IPv4Address]
     public let labels: NetworkLabels
     public let createdAt: Date
     public private(set) var attachments: [ContainerID: NetworkAttachment]
@@ -155,6 +158,9 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
         id: NetworkID,
         name: NetworkName,
         subnet: IPv4Subnet,
+        allocationSubnet: IPv4Subnet? = nil,
+        reservedAddresses: Set<IPv4Address> = [],
+        auxiliaryAddresses: [String: IPv4Address] = [:],
         labels: NetworkLabels = NetworkLabels(),
         createdAt: Date = .now,
         attachments: [ContainerID: NetworkAttachment] = [:]
@@ -162,6 +168,21 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
         self.id = id
         self.name = name
         self.subnet = subnet
+        if let allocationSubnet {
+            guard subnet.contains(allocationSubnet.network),
+                  subnet.contains(allocationSubnet.broadcast) else {
+                throw NetworkRecordError.allocationRangeOutsideSubnet
+            }
+        }
+        let allReservedAddresses = reservedAddresses.union(auxiliaryAddresses.values)
+        guard allReservedAddresses.allSatisfy({
+            $0 >= subnet.firstAssignableAddress && $0 <= subnet.lastAssignableAddress
+        }) else {
+            throw NetworkRecordError.reservedAddressOutsideSubnet
+        }
+        self.allocationSubnet = allocationSubnet
+        self.reservedAddresses = allReservedAddresses
+        self.auxiliaryAddresses = auxiliaryAddresses
         self.labels = labels
         self.createdAt = createdAt
         self.attachments = [:]
@@ -181,6 +202,9 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
               attachment.ipv4Address <= subnet.lastAssignableAddress else {
             throw NetworkAttachmentError.addressOutsideSubnet(attachment.ipv4Address)
         }
+        guard !reservedAddresses.contains(attachment.ipv4Address) else {
+            throw NetworkAttachmentError.addressReserved(attachment.ipv4Address)
+        }
         guard !attachments.values.contains(where: { $0.ipv4Address == attachment.ipv4Address }) else {
             throw NetworkAttachmentError.addressInUse(attachment.ipv4Address)
         }
@@ -197,6 +221,9 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
         case id
         case name
         case subnet
+        case allocationSubnet
+        case reservedAddresses
+        case auxiliaryAddresses
         case labels
         case createdAt
         case attachments
@@ -208,6 +235,9 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
             id: values.decode(NetworkID.self, forKey: .id),
             name: values.decode(NetworkName.self, forKey: .name),
             subnet: values.decode(IPv4Subnet.self, forKey: .subnet),
+            allocationSubnet: try values.decodeIfPresent(IPv4Subnet.self, forKey: .allocationSubnet),
+            reservedAddresses: try values.decodeIfPresent(Set<IPv4Address>.self, forKey: .reservedAddresses) ?? [],
+            auxiliaryAddresses: try values.decodeIfPresent([String: IPv4Address].self, forKey: .auxiliaryAddresses) ?? [:],
             labels: try values.decodeIfPresent(NetworkLabels.self, forKey: .labels) ?? NetworkLabels(),
             createdAt: try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast,
             attachments: try values.decodeIfPresent([ContainerID: NetworkAttachment].self, forKey: .attachments) ?? [:]
@@ -221,4 +251,10 @@ public enum NetworkAttachmentError: Error, Equatable, Sendable {
     case duplicateAlias
     case addressOutsideSubnet(IPv4Address)
     case addressInUse(IPv4Address)
+    case addressReserved(IPv4Address)
+}
+
+public enum NetworkRecordError: Error, Equatable, Sendable {
+    case allocationRangeOutsideSubnet
+    case reservedAddressOutsideSubnet
 }

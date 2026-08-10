@@ -60,6 +60,7 @@ public enum ContainerLifecycleState: String, Codable, Sendable {
     case paused
     case exited
     case dead
+    case restarting
 }
 
 /// The process I/O contract requested at container creation. Keeping it in the
@@ -75,25 +76,40 @@ public struct ContainerIOConfiguration: Codable, Equatable, Sendable {
     }
 }
 
+public enum ContainerMountKind: String, Codable, Equatable, Sendable {
+    case host
+    case tmpfs
+}
+
 /// The user-visible portion of a container's native runtime specification.
 /// It is persisted with the Engine record so a daemon restart can prepare the
 /// same guest again instead of retaining an identity that cannot be started.
 public struct ContainerMount: Codable, Equatable, Sendable {
+    public let kind: ContainerMountKind
     public let sourcePath: String
     public let destinationPath: String
     public let readOnly: Bool
+    public let options: [String]
 
-    public init(sourcePath: String, destinationPath: String, readOnly: Bool = false) throws {
-        guard sourcePath.hasPrefix("/"), !sourcePath.contains("\0") else {
+    public init(
+        sourcePath: String,
+        destinationPath: String,
+        readOnly: Bool = false,
+        kind: ContainerMountKind = .host,
+        options: [String] = []
+    ) throws {
+        guard kind == .tmpfs || (sourcePath.hasPrefix("/") && !sourcePath.contains("\0")) else {
             throw ContainerMountError.invalidSource
         }
         guard destinationPath.hasPrefix("/"), !destinationPath.contains("\0"),
               !destinationPath.split(separator: "/").contains("..") else {
             throw ContainerMountError.invalidDestination
         }
+        self.kind = kind
         self.sourcePath = sourcePath
         self.destinationPath = destinationPath
         self.readOnly = readOnly
+        self.options = options
     }
 
     public init(from decoder: any Decoder) throws {
@@ -101,14 +117,18 @@ public struct ContainerMount: Codable, Equatable, Sendable {
         try self.init(
             sourcePath: values.decode(String.self, forKey: .sourcePath),
             destinationPath: values.decode(String.self, forKey: .destinationPath),
-            readOnly: values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+            readOnly: values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false,
+            kind: values.decodeIfPresent(ContainerMountKind.self, forKey: .kind) ?? .host,
+            options: values.decodeIfPresent([String].self, forKey: .options) ?? []
         )
     }
 
     private enum CodingKeys: String, CodingKey {
+        case kind
         case sourcePath
         case destinationPath
         case readOnly
+        case options
     }
 }
 
@@ -127,6 +147,19 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
     public let user: String?
     public let hostname: String?
     public let mounts: [ContainerMount]
+    public let resources: ContainerResourceConfiguration
+    public let rootfsReadOnly: Bool
+    public let shmSizeInBytes: UInt64?
+    public let sysctls: [String: String]
+    public let capAdd: [String]
+    public let capDrop: [String]
+    public let noNewPrivileges: Bool
+    public let initProcess: Bool
+    public let dnsServers: [String]
+    public let dnsSearchDomains: [String]
+    public let dnsOptions: [String]
+    public let logDriver: ContainerLogDriver
+    public let restartPolicy: ContainerRestartPolicy
 
     public init(
         networking: Bool = true,
@@ -134,7 +167,20 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
         workingDirectory: String? = nil,
         user: String? = nil,
         hostname: String? = nil,
-        mounts: [ContainerMount] = []
+        mounts: [ContainerMount] = [],
+        resources: ContainerResourceConfiguration = ContainerResourceConfiguration(),
+        rootfsReadOnly: Bool = false,
+        shmSizeInBytes: UInt64? = nil,
+        sysctls: [String: String] = [:],
+        capAdd: [String] = [],
+        capDrop: [String] = [],
+        noNewPrivileges: Bool = false,
+        initProcess: Bool = false,
+        dnsServers: [String] = [],
+        dnsSearchDomains: [String] = [],
+        dnsOptions: [String] = [],
+        logDriver: ContainerLogDriver = .jsonFile,
+        restartPolicy: ContainerRestartPolicy = ContainerRestartPolicy()
     ) {
         self.networking = networking
         self.environment = environment
@@ -142,6 +188,19 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
         self.user = user
         self.hostname = hostname
         self.mounts = mounts
+        self.resources = resources
+        self.rootfsReadOnly = rootfsReadOnly
+        self.shmSizeInBytes = shmSizeInBytes
+        self.sysctls = sysctls
+        self.capAdd = capAdd
+        self.capDrop = capDrop
+        self.noNewPrivileges = noNewPrivileges
+        self.initProcess = initProcess
+        self.dnsServers = dnsServers
+        self.dnsSearchDomains = dnsSearchDomains
+        self.dnsOptions = dnsOptions
+        self.logDriver = logDriver
+        self.restartPolicy = restartPolicy
     }
 
     public init(from decoder: any Decoder) throws {
@@ -152,7 +211,20 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
             workingDirectory: try values.decodeIfPresent(String.self, forKey: .workingDirectory),
             user: try values.decodeIfPresent(String.self, forKey: .user),
             hostname: try values.decodeIfPresent(String.self, forKey: .hostname),
-            mounts: try values.decodeIfPresent([ContainerMount].self, forKey: .mounts) ?? []
+            mounts: try values.decodeIfPresent([ContainerMount].self, forKey: .mounts) ?? [],
+            resources: try values.decodeIfPresent(ContainerResourceConfiguration.self, forKey: .resources) ?? ContainerResourceConfiguration(),
+            rootfsReadOnly: try values.decodeIfPresent(Bool.self, forKey: .rootfsReadOnly) ?? false,
+            shmSizeInBytes: try values.decodeIfPresent(UInt64.self, forKey: .shmSizeInBytes),
+            sysctls: try values.decodeIfPresent([String: String].self, forKey: .sysctls) ?? [:],
+            capAdd: try values.decodeIfPresent([String].self, forKey: .capAdd) ?? [],
+            capDrop: try values.decodeIfPresent([String].self, forKey: .capDrop) ?? [],
+            noNewPrivileges: try values.decodeIfPresent(Bool.self, forKey: .noNewPrivileges) ?? false,
+            initProcess: try values.decodeIfPresent(Bool.self, forKey: .initProcess) ?? false,
+            dnsServers: try values.decodeIfPresent([String].self, forKey: .dnsServers) ?? [],
+            dnsSearchDomains: try values.decodeIfPresent([String].self, forKey: .dnsSearchDomains) ?? [],
+            dnsOptions: try values.decodeIfPresent([String].self, forKey: .dnsOptions) ?? [],
+            logDriver: try values.decodeIfPresent(ContainerLogDriver.self, forKey: .logDriver) ?? .jsonFile,
+            restartPolicy: try values.decodeIfPresent(ContainerRestartPolicy.self, forKey: .restartPolicy) ?? ContainerRestartPolicy()
         )
     }
 
@@ -163,6 +235,19 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
         case user
         case hostname
         case mounts
+        case resources
+        case rootfsReadOnly
+        case shmSizeInBytes
+        case sysctls
+        case capAdd
+        case capDrop
+        case noNewPrivileges
+        case initProcess
+        case dnsServers
+        case dnsSearchDomains
+        case dnsOptions
+        case logDriver
+        case restartPolicy
     }
 }
 
@@ -182,7 +267,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
     public let labels: [String: String]
     public let command: [String]
     public let io: ContainerIOConfiguration
-    public let runtimeConfiguration: ContainerRuntimeConfiguration
+    public private(set) var runtimeConfiguration: ContainerRuntimeConfiguration
     public var state: ContainerLifecycleState
     public let createdAt: Date
     public private(set) var startedAt: Date?
@@ -222,7 +307,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
     }
 
     public mutating func markRunning(at date: Date = .now) throws {
-        guard state == .created || state == .exited else {
+        guard state == .created || state == .exited || state == .restarting else {
             throw ContainerStateTransitionError.cannotStart(state)
         }
         state = .running
@@ -231,8 +316,40 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         exitCode = nil
     }
 
+    public mutating func setRestartPolicy(_ policy: ContainerRestartPolicy) {
+        let configuration = runtimeConfiguration
+        runtimeConfiguration = ContainerRuntimeConfiguration(
+            networking: configuration.networking,
+            environment: configuration.environment,
+            workingDirectory: configuration.workingDirectory,
+            user: configuration.user,
+            hostname: configuration.hostname,
+            mounts: configuration.mounts,
+            resources: configuration.resources,
+            rootfsReadOnly: configuration.rootfsReadOnly,
+            shmSizeInBytes: configuration.shmSizeInBytes,
+            sysctls: configuration.sysctls,
+            capAdd: configuration.capAdd,
+            capDrop: configuration.capDrop,
+            noNewPrivileges: configuration.noNewPrivileges,
+            initProcess: configuration.initProcess,
+            dnsServers: configuration.dnsServers,
+            dnsSearchDomains: configuration.dnsSearchDomains,
+            dnsOptions: configuration.dnsOptions,
+            logDriver: configuration.logDriver,
+            restartPolicy: policy
+        )
+    }
+
+    public mutating func markRestarting() throws {
+        guard state == .running || state == .exited else {
+            throw ContainerStateTransitionError.cannotStart(state)
+        }
+        state = .restarting
+    }
+
     public mutating func markExited(code: Int32, at date: Date = .now) throws {
-        guard state == .running else {
+        guard state == .running || state == .restarting else {
             throw ContainerStateTransitionError.cannotExit(state)
         }
         state = .exited
@@ -241,7 +358,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
     }
 
     public mutating func markDead(at date: Date = .now) throws {
-        guard state == .running else {
+        guard state == .running || state == .restarting else {
             throw ContainerStateTransitionError.cannotExit(state)
         }
         state = .dead
@@ -263,6 +380,10 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
             }
         case .running, .paused:
             guard startedAt != nil, finishedAt == nil, exitCode == nil else {
+                throw ContainerRecordError.invalidLifecycleMetadata(state)
+            }
+        case .restarting:
+            guard startedAt != nil else {
                 throw ContainerRecordError.invalidLifecycleMetadata(state)
             }
         case .exited:

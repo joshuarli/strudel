@@ -1,11 +1,37 @@
 import Containerization
-import Engine
+@testable import Engine
 import EngineAPI
 import EngineModel
 import Foundation
 import Images
 import Runtime
 import Testing
+
+@Test
+func dockerLogFilteringHonorsStreamsTailTimeWindowsAndTimestamps() throws {
+    let old = Date(timeIntervalSince1970: 1_700_000_000)
+    let current = Date(timeIntervalSince1970: 1_700_000_100)
+    let chunks = [
+        ProcessOutputChunk(stream: .stdout, data: Data("old\n".utf8), timestamp: old),
+        ProcessOutputChunk(stream: .stderr, data: Data("warning\n".utf8), timestamp: current),
+        ProcessOutputChunk(stream: .stdout, data: Data("new\n".utf8), timestamp: current)
+    ]
+    let request = try DockerLogsRequest(
+        stdout: true,
+        stderr: false,
+        timestamps: true,
+        tail: 1,
+        since: Date(timeIntervalSince1970: 1_700_000_050)
+    )
+    let filtered = DockerEngine.filteredLogs(chunks, request: request)
+    #expect(filtered.count == 1)
+    let encoded = DockerEngine.encodedLogChunk(
+        filtered[0],
+        io: ContainerIOConfiguration(),
+        timestamps: request.timestamps
+    )
+    #expect(encoded.count > filtered[0].data.count + 8)
+}
 
 @Test
 func dockerNetworkRoutesCreateListInspectAndRemoveBridgeNetwork() async throws {
@@ -88,6 +114,38 @@ func dockerNetworkRoutesRejectUnsupportedConfigurationWithoutCreatingNetwork() a
     let list = await router.respond(to: HTTPRequest(method: .get, path: "/networks"))
     let networkList = try #require(try JSONSerialization.jsonObject(with: list.body) as? [[String: Any]])
     #expect(networkList.isEmpty)
+}
+
+@Test
+func dockerNetworkRoutesPersistIPAMAllocationRangeAndAuxiliaryAddresses() async throws {
+    let router = await EngineRoutes.makeRouter()
+    let engine = DockerEngine(
+        images: EngineImageStore(nativeStore: .default),
+        runtime: UnavailableRuntime()
+    )
+    await DockerEngineRoutes.register(on: router, engine: engine)
+
+    let create = await router.respond(
+        to: HTTPRequest(
+            method: .post,
+            path: "/networks/create",
+            body: Data(
+                """
+                {"Name":"ipam-range","IPAM":{"Config":[{"Subnet":"10.42.0.0/24","IPRange":"10.42.0.128/25","AuxAddress":{"dns":"10.42.0.10"}}]}}
+                """.utf8
+            )
+        )
+    )
+    #expect(create.statusCode == 201)
+    let id = try #require((try JSONSerialization.jsonObject(with: create.body) as? [String: Any])?["Id"] as? String)
+
+    let inspect = await router.respond(to: HTTPRequest(method: .get, path: "/networks/\(id)"))
+    #expect(inspect.statusCode == 200)
+    let json = try #require(try JSONSerialization.jsonObject(with: inspect.body) as? [String: Any])
+    let ipam = try #require(json["IPAM"] as? [String: Any])
+    let config = try #require((ipam["Config"] as? [[String: Any]])?.first)
+    #expect(config["IPRange"] as? String == "10.42.0.128/25")
+    #expect((config["AuxiliaryAddresses"] as? [String: String])?.values.contains("10.42.0.10") == true)
 }
 
 @Test

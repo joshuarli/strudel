@@ -1,9 +1,9 @@
 import Foundation
 import EngineModel
 
-/// Docker's `POST /containers/create` request. This deliberately decodes only
-/// M2 fields; unsupported host configuration is rejected by the Engine layer
-/// instead of being ignored.
+/// Docker's `POST /containers/create` request. The host configuration is kept
+/// typed at the API boundary so resource and isolation requests cannot vanish
+/// while being translated to the native runtime.
 public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let image: String
     public let labels: [String: String]
@@ -21,6 +21,7 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
     public let networkMode: String?
     public let binds: [String]
     public let mounts: [DockerMount]
+    public let hostConfiguration: DockerHostConfiguration
 
     enum CodingKeys: String, CodingKey {
         case image = "Image"
@@ -53,10 +54,15 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
         openStdin = try values.decodeIfPresent(Bool.self, forKey: .openStdin) ?? false
         let hostConfiguration = try values.decodeIfPresent(DockerHostConfiguration.self, forKey: .hostConfiguration)
+        self.hostConfiguration = hostConfiguration ?? DockerHostConfiguration()
         publishedPorts = hostConfiguration?.publishedPorts ?? []
         networkMode = hostConfiguration?.networkMode
         binds = hostConfiguration?.binds ?? []
         mounts = hostConfiguration?.mounts ?? []
+    }
+
+    public func validateForCurrentRuntime() throws {
+        try hostConfiguration.validateForCurrentRuntime()
     }
 }
 
@@ -96,6 +102,119 @@ public struct DockerHealthcheck: Decodable, Sendable, Equatable {
     }
 }
 
+public struct DockerRestartPolicy: Codable, Sendable, Equatable {
+    public let name: String
+    public let maximumRetryCount: Int
+
+    public init(name: String = "no", maximumRetryCount: Int = 0) {
+        self.name = name
+        self.maximumRetryCount = maximumRetryCount
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        name = try values.decodeIfPresent(String.self, forKey: .name) ?? "no"
+        maximumRetryCount = try values.decodeIfPresent(Int.self, forKey: .maximumRetryCount) ?? 0
+    }
+
+    public func configuration() throws -> ContainerRestartPolicy {
+        guard maximumRetryCount >= 0 else {
+            throw DockerContainerAPIError.invalidResource("RestartPolicy.MaximumRetryCount must not be negative")
+        }
+        let normalized = name.lowercased()
+        guard let policyName = switch normalized {
+        case "no", "": ContainerRestartPolicyName.no
+        case "always": ContainerRestartPolicyName.always
+        case "unless-stopped": ContainerRestartPolicyName.unlessStopped
+        case "on-failure": ContainerRestartPolicyName.onFailure
+        default: nil
+        } else {
+            throw DockerContainerAPIError.invalidResource("unsupported restart policy \(name)")
+        }
+        guard policyName == .onFailure || maximumRetryCount == 0 else {
+            throw DockerContainerAPIError.invalidResource(
+                "RestartPolicy.MaximumRetryCount is only valid with on-failure"
+            )
+        }
+        return ContainerRestartPolicy(name: policyName, maximumRetryCount: maximumRetryCount)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case name = "Name"
+        case maximumRetryCount = "MaximumRetryCount"
+    }
+}
+
+public struct DockerLogConfiguration: Codable, Sendable, Equatable {
+    public let type: String
+    public let configuration: [String: String]
+
+    enum CodingKeys: String, CodingKey {
+        case type = "Type"
+        case configuration = "Config"
+    }
+
+    public init(type: String = "json-file", configuration: [String: String] = [:]) {
+        self.type = type
+        self.configuration = configuration
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        type = try values.decodeIfPresent(String.self, forKey: .type) ?? "json-file"
+        configuration = try values.decodeIfPresent([String: String].self, forKey: .configuration) ?? [:]
+    }
+
+    public func driver() throws -> ContainerLogDriver {
+        switch type.lowercased() {
+        case "", "json-file": return .jsonFile
+        case "none": return .none
+        default:
+            throw DockerContainerAPIError.unsupportedHostConfiguration("LogConfig.Type=\(type)")
+        }
+    }
+}
+
+public struct DockerContainerUpdateRequest: Decodable, Sendable, Equatable {
+    public let restartPolicy: DockerRestartPolicy?
+    public let memoryBytes: Int64?
+    public let memorySwapBytes: Int64?
+    public let memoryReservationBytes: Int64?
+    public let nanoCPUs: Int64?
+    public let cpuPeriod: Int64?
+    public let cpuQuota: Int64?
+    public let cpuShares: Int64?
+    public let cpusetCPUs: String?
+    public let pidsLimit: Int64?
+    public let blkioWeight: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case restartPolicy = "RestartPolicy"
+        case memoryBytes = "Memory"
+        case memorySwapBytes = "MemorySwap"
+        case memoryReservationBytes = "MemoryReservation"
+        case nanoCPUs = "NanoCpus"
+        case cpuPeriod = "CpuPeriod"
+        case cpuQuota = "CpuQuota"
+        case cpuShares = "CpuShares"
+        case cpusetCPUs = "CpusetCpus"
+        case pidsLimit = "PidsLimit"
+        case blkioWeight = "BlkioWeight"
+    }
+}
+
+public struct DockerContainerUpdateResponse: Encodable, Sendable, Equatable {
+    public let warnings: [String]
+
+    public init(warnings: [String] = []) {
+        self.warnings = warnings
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case warnings = "Warnings"
+    }
+}
+
 public struct DockerNetworkEndpointConfiguration: Decodable, Sendable {
     public let aliases: [String]
     public let ipv4Address: String?
@@ -125,20 +244,96 @@ private struct DockerEndpointIPAMConfiguration: Decodable, Sendable {
     }
 }
 
-/// The subset of Docker's host configuration that affects the network
-/// contract. Parsing the dynamic wire map here prevents `PortBindings` from
-/// becoming an unvalidated string dictionary in Engine code.
+/// The subset of Docker's host configuration that Strudel can either apply or
+/// validate. Fields which Apple Container cannot change are retained here so a
+/// non-default request receives a Docker error instead of being ignored.
 public struct DockerHostConfiguration: Decodable, Sendable {
     public let networkMode: String?
     public let publishedPorts: [PublishedPort]
     public let binds: [String]
     public let mounts: [DockerMount]
+    public let memoryBytes: Int64?
+    public let memorySwapBytes: Int64?
+    public let memoryReservationBytes: Int64?
+    public let nanoCPUs: Int64?
+    public let cpuPeriod: Int64?
+    public let cpuQuota: Int64?
+    public let cpuShares: Int64?
+    public let cpusetCPUs: String?
+    public let pidsLimit: Int64?
+    public let shmSizeBytes: Int64?
+    public let readOnlyRootfs: Bool
+    public let sysctls: [String: String]
+    public let capAdd: [String]
+    public let capDrop: [String]
+    public let securityOptions: [String]
+    public let initProcess: Bool
+    public let dnsServers: [String]
+    public let dnsSearchDomains: [String]
+    public let dnsOptions: [String]
+    public let tmpfs: [String: String]
+    public let extraHosts: [String]
+    public let logConfiguration: DockerLogConfiguration
+    public let restartPolicy: DockerRestartPolicy
 
     enum CodingKeys: String, CodingKey {
         case networkMode = "NetworkMode"
         case portBindings = "PortBindings"
         case binds = "Binds"
         case mounts = "Mounts"
+        case memory = "Memory"
+        case memorySwap = "MemorySwap"
+        case memoryReservation = "MemoryReservation"
+        case nanoCPUs = "NanoCpus"
+        case cpuPeriod = "CpuPeriod"
+        case cpuQuota = "CpuQuota"
+        case cpuShares = "CpuShares"
+        case cpusetCPUs = "CpusetCpus"
+        case pidsLimit = "PidsLimit"
+        case shmSize = "ShmSize"
+        case readOnlyRootfs = "ReadonlyRootfs"
+        case sysctls = "Sysctls"
+        case capAdd = "CapAdd"
+        case capDrop = "CapDrop"
+        case securityOptions = "SecurityOpt"
+        case initProcess = "Init"
+        case dnsServers = "Dns"
+        case dnsSearchDomains = "DnsSearch"
+        case dnsOptions = "DnsOptions"
+        case tmpfs = "Tmpfs"
+        case extraHosts = "ExtraHosts"
+        case logConfiguration = "LogConfig"
+        case restartPolicy = "RestartPolicy"
+    }
+
+    public init() {
+        networkMode = nil
+        publishedPorts = []
+        binds = []
+        mounts = []
+        memoryBytes = nil
+        memorySwapBytes = nil
+        memoryReservationBytes = nil
+        nanoCPUs = nil
+        cpuPeriod = nil
+        cpuQuota = nil
+        cpuShares = nil
+        cpusetCPUs = nil
+        pidsLimit = nil
+        shmSizeBytes = nil
+        readOnlyRootfs = false
+        sysctls = [:]
+        capAdd = []
+        capDrop = []
+        securityOptions = []
+        initProcess = false
+        dnsServers = []
+        dnsSearchDomains = []
+        dnsOptions = []
+        tmpfs = [:]
+        extraHosts = []
+        logConfiguration = DockerLogConfiguration()
+        restartPolicy = DockerRestartPolicy()
     }
 
     public init(from decoder: any Decoder) throws {
@@ -146,6 +341,29 @@ public struct DockerHostConfiguration: Decodable, Sendable {
         networkMode = try values.decodeIfPresent(String.self, forKey: .networkMode)
         binds = try values.decodeIfPresent([String].self, forKey: .binds) ?? []
         mounts = try values.decodeIfPresent([DockerMount].self, forKey: .mounts) ?? []
+        memoryBytes = try values.decodeIfPresent(Int64.self, forKey: .memory)
+        memorySwapBytes = try values.decodeIfPresent(Int64.self, forKey: .memorySwap)
+        memoryReservationBytes = try values.decodeIfPresent(Int64.self, forKey: .memoryReservation)
+        nanoCPUs = try values.decodeIfPresent(Int64.self, forKey: .nanoCPUs)
+        cpuPeriod = try values.decodeIfPresent(Int64.self, forKey: .cpuPeriod)
+        cpuQuota = try values.decodeIfPresent(Int64.self, forKey: .cpuQuota)
+        cpuShares = try values.decodeIfPresent(Int64.self, forKey: .cpuShares)
+        cpusetCPUs = try values.decodeIfPresent(String.self, forKey: .cpusetCPUs)
+        pidsLimit = try values.decodeIfPresent(Int64.self, forKey: .pidsLimit)
+        shmSizeBytes = try values.decodeIfPresent(Int64.self, forKey: .shmSize)
+        readOnlyRootfs = try values.decodeIfPresent(Bool.self, forKey: .readOnlyRootfs) ?? false
+        sysctls = try values.decodeIfPresent([String: String].self, forKey: .sysctls) ?? [:]
+        capAdd = try values.decodeIfPresent([String].self, forKey: .capAdd) ?? []
+        capDrop = try values.decodeIfPresent([String].self, forKey: .capDrop) ?? []
+        securityOptions = try values.decodeIfPresent([String].self, forKey: .securityOptions) ?? []
+        initProcess = try values.decodeIfPresent(Bool.self, forKey: .initProcess) ?? false
+        dnsServers = try values.decodeIfPresent([String].self, forKey: .dnsServers) ?? []
+        dnsSearchDomains = try values.decodeIfPresent([String].self, forKey: .dnsSearchDomains) ?? []
+        dnsOptions = try values.decodeIfPresent([String].self, forKey: .dnsOptions) ?? []
+        tmpfs = try values.decodeIfPresent([String: String].self, forKey: .tmpfs) ?? [:]
+        extraHosts = try values.decodeIfPresent([String].self, forKey: .extraHosts) ?? []
+        logConfiguration = try values.decodeIfPresent(DockerLogConfiguration.self, forKey: .logConfiguration) ?? DockerLogConfiguration()
+        restartPolicy = try values.decodeIfPresent(DockerRestartPolicy.self, forKey: .restartPolicy) ?? DockerRestartPolicy()
         let hasPortBindings: Bool
         if values.contains(.portBindings) {
             hasPortBindings = try !values.decodeNil(forKey: .portBindings)
@@ -180,6 +398,50 @@ public struct DockerHostConfiguration: Decodable, Sendable {
             ($0.transport.rawValue, $0.containerPort, $0.hostPort) < ($1.transport.rawValue, $1.containerPort, $1.hostPort)
         }
     }
+
+    public func validateForCurrentRuntime() throws {
+        if let nanoCPUs, nanoCPUs < 0 {
+            throw DockerContainerAPIError.invalidResource("NanoCpus must not be negative")
+        }
+        if let nanoCPUs, nanoCPUs > 0 {
+            let hostCores = Int64(ProcessInfo.processInfo.activeProcessorCount)
+            guard nanoCPUs <= hostCores * 1_000_000_000 else {
+                throw DockerContainerAPIError.invalidResource("NanoCpus exceeds the host CPU count")
+            }
+        }
+        if let value = memorySwapBytes, value != 0 {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("MemorySwap")
+        }
+        if let value = memoryReservationBytes, value != 0 {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("MemoryReservation")
+        }
+        if let value = cpuPeriod, value != 0 {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("CpuPeriod")
+        }
+        if let value = cpuQuota, value != 0 {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("CpuQuota")
+        }
+        if let value = cpuShares, value != 0 {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("CpuShares")
+        }
+        if let value = cpusetCPUs, !value.isEmpty {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("CpusetCpus")
+        }
+        if let value = pidsLimit, value != 0 {
+            throw DockerContainerAPIError.unsupportedHostConfiguration("PidsLimit")
+        }
+        if let value = shmSizeBytes, value < 0 {
+            throw DockerContainerAPIError.invalidResource("ShmSize must not be negative")
+        }
+        for option in securityOptions {
+            let normalized = option.lowercased().replacingOccurrences(of: "_", with: "-")
+            guard normalized == "no-new-privileges" || normalized == "no-new-privileges=true" else {
+                throw DockerContainerAPIError.unsupportedHostConfiguration("SecurityOpt=(option)")
+            }
+        }
+        _ = try restartPolicy.configuration()
+        _ = try logConfiguration.driver()
+    }
 }
 
 public enum DockerMountType: String, Decodable, Sendable {
@@ -193,12 +455,25 @@ public struct DockerMount: Decodable, Sendable {
     public let source: String
     public let target: String
     public let readOnly: Bool
+    public let tmpfsSizeBytes: Int64?
+    public let tmpfsMode: UInt32?
 
     enum CodingKeys: String, CodingKey {
         case type = "Type"
         case source = "Source"
         case target = "Target"
         case readOnly = "ReadOnly"
+        case tmpfsOptions = "TmpfsOptions"
+    }
+
+    private struct DockerTmpfsOptions: Decodable, Sendable {
+        let sizeBytes: Int64?
+        let mode: UInt32?
+
+        enum CodingKeys: String, CodingKey {
+            case sizeBytes = "SizeBytes"
+            case mode = "Mode"
+        }
     }
 
     public init(from decoder: any Decoder) throws {
@@ -207,6 +482,9 @@ public struct DockerMount: Decodable, Sendable {
         source = try values.decodeIfPresent(String.self, forKey: .source) ?? ""
         target = try values.decode(String.self, forKey: .target)
         readOnly = try values.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+        let tmpfsOptions = try values.decodeIfPresent(DockerTmpfsOptions.self, forKey: .tmpfsOptions)
+        tmpfsSizeBytes = tmpfsOptions?.sizeBytes
+        tmpfsMode = tmpfsOptions?.mode
     }
 }
 
@@ -255,6 +533,98 @@ public enum DockerContainerAPIError: Error, Equatable, Sendable {
     case invalidPortBinding
     case unsupportedPublishedHostAddress(String)
     case invalidHealthcheck
+    case invalidResource(String)
+    case unsupportedHostConfiguration(String)
+    case invalidLogsParameter(String)
+
+    public var message: String {
+        switch self {
+        case .invalidPortBinding: "invalid port binding"
+        case .unsupportedPublishedHostAddress(let address): "published host address \(address) is not supported"
+        case .invalidHealthcheck: "invalid healthcheck"
+        case .invalidResource(let message): message
+        case .unsupportedHostConfiguration(let field): "host configuration \(field) is not supported"
+        case .invalidLogsParameter(let parameter): "invalid logs parameter: \(parameter)"
+        }
+    }
+}
+
+/// The query contract for `GET /containers/{id}/logs`. Docker's query boolean
+/// parser treats any non-empty value other than a small false set as true; the
+/// same rule is kept here so route handlers do not invent endpoint-specific
+/// parsing.
+public struct DockerLogsRequest: Sendable, Equatable {
+    public let stdout: Bool
+    public let stderr: Bool
+    public let follow: Bool
+    public let timestamps: Bool
+    public let tail: Int?
+    public let since: Date?
+    public let until: Date?
+
+    public init(
+        stdout: Bool = true,
+        stderr: Bool = true,
+        follow: Bool = false,
+        timestamps: Bool = false,
+        tail: Int? = nil,
+        since: Date? = nil,
+        until: Date? = nil
+    ) throws {
+        guard stdout || stderr else {
+            throw DockerContainerAPIError.invalidLogsParameter("stdout and stderr cannot both be false")
+        }
+        guard tail == nil || tail! >= 0 else {
+            throw DockerContainerAPIError.invalidLogsParameter("tail")
+        }
+        guard since == nil || until == nil || since! <= until! else {
+            throw DockerContainerAPIError.invalidLogsParameter("since must not be after until")
+        }
+        self.stdout = stdout
+        self.stderr = stderr
+        self.follow = follow
+        self.timestamps = timestamps
+        self.tail = tail
+        self.since = since
+        self.until = until
+    }
+
+    public init(queryItems: [HTTPQueryItem]) throws {
+        func value(_ name: String) -> String? {
+            queryItems.first(where: { $0.name == name })?.value
+        }
+        func bool(_ name: String, default defaultValue: Bool) -> Bool {
+            guard let raw = value(name) else { return defaultValue }
+            return !["", "0", "no", "false", "none"].contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+        func date(_ name: String) throws -> Date? {
+            guard let raw = value(name), !raw.isEmpty else { return nil }
+            if let seconds = Double(raw) { return Date(timeIntervalSince1970: seconds) }
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let parsed = formatter.date(from: raw) { return parsed }
+            formatter.formatOptions = [.withInternetDateTime]
+            guard let parsed = formatter.date(from: raw) else {
+                throw DockerContainerAPIError.invalidLogsParameter(name)
+            }
+            return parsed
+        }
+        let rawTail = value("tail")
+        let tail: Int? = if rawTail == nil || rawTail?.isEmpty == true || rawTail?.lowercased() == "all" {
+            nil
+        } else {
+            Int(rawTail!).flatMap { $0 >= 0 ? $0 : nil }
+        }
+        try self.init(
+            stdout: bool("stdout", default: true),
+            stderr: bool("stderr", default: true),
+            follow: bool("follow", default: false),
+            timestamps: bool("timestamps", default: false),
+            tail: tail,
+            since: try date("since"),
+            until: try date("until")
+        )
+    }
 }
 
 public struct DockerContainerCreateResponse: Encodable, Sendable {
@@ -375,6 +745,7 @@ public struct DockerContainerInspection: Encodable, Sendable {
     public let image: String
     public let state: DockerContainerState
     public let config: DockerContainerConfig
+    public let hostConfiguration: DockerContainerHostConfiguration
     public let networkSettings: DockerContainerNetworkSettings
 
     public init(
@@ -386,6 +757,7 @@ public struct DockerContainerInspection: Encodable, Sendable {
         image: String,
         state: DockerContainerState,
         config: DockerContainerConfig,
+        hostConfiguration: DockerContainerHostConfiguration = DockerContainerHostConfiguration(),
         networkSettings: DockerContainerNetworkSettings = DockerContainerNetworkSettings()
     ) {
         self.id = id
@@ -396,6 +768,7 @@ public struct DockerContainerInspection: Encodable, Sendable {
         self.image = image
         self.state = state
         self.config = config
+        self.hostConfiguration = hostConfiguration
         self.networkSettings = networkSettings
     }
 
@@ -408,7 +781,74 @@ public struct DockerContainerInspection: Encodable, Sendable {
         case image = "Image"
         case state = "State"
         case config = "Config"
+        case hostConfiguration = "HostConfig"
         case networkSettings = "NetworkSettings"
+    }
+}
+
+public struct DockerContainerHostConfiguration: Encodable, Sendable, Equatable {
+    public let memory: Int64
+    public let memorySwap: Int64
+    public let memoryReservation: Int64
+    public let nanoCPUs: Int64
+    public let shmSize: Int64
+    public let readOnlyRootfs: Bool
+    public let sysctls: [String: String]
+    public let capAdd: [String]
+    public let capDrop: [String]
+    public let securityOptions: [String]
+    public let initProcess: Bool
+    public let tmpfs: [String: String]
+    public let logConfiguration: DockerLogConfiguration
+    public let restartPolicy: DockerRestartPolicy
+
+    public init(
+        memory: Int64 = 0,
+        memorySwap: Int64 = 0,
+        memoryReservation: Int64 = 0,
+        nanoCPUs: Int64 = 0,
+        shmSize: Int64 = 64 * 1024 * 1024,
+        readOnlyRootfs: Bool = false,
+        sysctls: [String: String] = [:],
+        capAdd: [String] = [],
+        capDrop: [String] = [],
+        securityOptions: [String] = [],
+        initProcess: Bool = false,
+        tmpfs: [String: String] = [:],
+        logConfiguration: DockerLogConfiguration = DockerLogConfiguration(),
+        restartPolicy: DockerRestartPolicy = DockerRestartPolicy()
+    ) {
+        self.memory = memory
+        self.memorySwap = memorySwap
+        self.memoryReservation = memoryReservation
+        self.nanoCPUs = nanoCPUs
+        self.shmSize = shmSize
+        self.readOnlyRootfs = readOnlyRootfs
+        self.sysctls = sysctls
+        self.capAdd = capAdd
+        self.capDrop = capDrop
+        self.securityOptions = securityOptions
+        self.initProcess = initProcess
+        self.tmpfs = tmpfs
+        self.logConfiguration = logConfiguration
+        self.restartPolicy = restartPolicy
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case memory = "Memory"
+        case memorySwap = "MemorySwap"
+        case memoryReservation = "MemoryReservation"
+        case nanoCPUs = "NanoCpus"
+        case shmSize = "ShmSize"
+        case readOnlyRootfs = "ReadonlyRootfs"
+        case sysctls = "Sysctls"
+        case capAdd = "CapAdd"
+        case capDrop = "CapDrop"
+        case securityOptions = "SecurityOpt"
+        case initProcess = "Init"
+        case tmpfs = "Tmpfs"
+        case logConfiguration = "LogConfig"
+        case restartPolicy = "RestartPolicy"
     }
 }
 

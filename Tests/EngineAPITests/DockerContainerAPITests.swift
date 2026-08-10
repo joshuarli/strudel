@@ -81,6 +81,137 @@ func dockerContainerCreateDecodesComposeEnvironmentMountNetworkAndHealthContract
 }
 
 @Test
+func dockerContainerCreatePreservesAppleResourceAndIsolationRequests() throws {
+    let request = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data(
+            """
+            {
+              "Image": "alpine",
+              "HostConfig": {
+                "Memory": 536870912,
+                "NanoCpus": 1500000000,
+                "ShmSize": 134217728,
+                "ReadonlyRootfs": true,
+                "Sysctls": {"net.ipv4.ip_forward": "1"},
+                "CapAdd": ["NET_ADMIN"],
+                "CapDrop": ["MKNOD"],
+                "SecurityOpt": ["no-new-privileges"],
+                "Init": true,
+                "Dns": ["1.1.1.1"],
+                "DnsSearch": ["example.test"],
+                "DnsOptions": ["timeout:2"],
+                "Tmpfs": {"/run": "rw,noexec,size=8m"},
+                "ExtraHosts": ["host.test:10.0.0.4"]
+              }
+            }
+            """.utf8
+        )
+    )
+
+    try request.validateForCurrentRuntime()
+    // The API boundary keeps the raw Docker units; Engine performs the typed
+    // conversion after validation.
+    #expect(request.hostConfiguration.memoryBytes == 536870912)
+    #expect(request.hostConfiguration.nanoCPUs == 1500000000)
+    #expect(request.hostConfiguration.shmSizeBytes == 134217728)
+    #expect(request.hostConfiguration.readOnlyRootfs)
+    #expect(request.hostConfiguration.sysctls["net.ipv4.ip_forward"] == "1")
+    #expect(request.hostConfiguration.capAdd == ["NET_ADMIN"])
+    #expect(request.hostConfiguration.capDrop == ["MKNOD"])
+    #expect(request.hostConfiguration.initProcess)
+    #expect(request.hostConfiguration.tmpfs["/run"] == "rw,noexec,size=8m")
+    #expect(request.hostConfiguration.extraHosts == ["host.test:10.0.0.4"])
+}
+
+@Test(arguments: [
+    "MemorySwap",
+    "MemoryReservation",
+    "CpuPeriod",
+    "CpuQuota",
+    "CpuShares",
+    "CpusetCpus",
+    "PidsLimit"
+])
+func dockerContainerCreateRejectsUnsupportedResourceControls(field: String) throws {
+    let value = field == "CpusetCpus" ? "\"0\"" : "1"
+    let json = "{\"Image\":\"alpine\",\"HostConfig\":{\"\(field)\":\(value)}}"
+    let request = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data(json.utf8)
+    )
+    #expect(throws: DockerContainerAPIError.unsupportedHostConfiguration(field)) {
+        try request.validateForCurrentRuntime()
+    }
+}
+
+@Test
+func dockerContainerUpdateDecodesRestartPolicyAndFixedResources() throws {
+    let request = try JSONDecoder().decode(
+        DockerContainerUpdateRequest.self,
+        from: Data(
+            """
+            {
+              "RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 3},
+              "Memory": 536870912,
+              "PidsLimit": 0
+            }
+            """.utf8
+        )
+    )
+
+    #expect(request.restartPolicy?.name == "on-failure")
+    #expect(request.restartPolicy?.maximumRetryCount == 3)
+    #expect(request.memoryBytes == 536870912)
+    #expect(request.pidsLimit == 0)
+    #expect(try request.restartPolicy?.configuration().name == .onFailure)
+}
+
+@Test
+func dockerLogsRequestMatchesDockerQueryDefaultsAndFilters() throws {
+    let request = try DockerLogsRequest(queryItems: [
+        HTTPQueryItem(name: "stdout", value: "0"),
+        HTTPQueryItem(name: "stderr", value: "true"),
+        HTTPQueryItem(name: "follow", value: "1"),
+        HTTPQueryItem(name: "timestamps", value: "true"),
+        HTTPQueryItem(name: "tail", value: "5"),
+        HTTPQueryItem(name: "since", value: "1700000000")
+    ])
+
+    #expect(!request.stdout)
+    #expect(request.stderr)
+    #expect(request.follow)
+    #expect(request.timestamps)
+    #expect(request.tail == 5)
+    #expect(request.since == Date(timeIntervalSince1970: 1_700_000_000))
+
+    #expect(throws: DockerContainerAPIError.invalidLogsParameter("stdout and stderr cannot both be false")) {
+        _ = try DockerLogsRequest(queryItems: [
+            HTTPQueryItem(name: "stdout", value: "false"),
+            HTTPQueryItem(name: "stderr", value: "0")
+        ])
+    }
+}
+
+@Test
+func dockerContainerLogConfigurationSupportsJSONFileAndNoneOnly() throws {
+    let jsonFile = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data("{\"Image\":\"alpine\",\"HostConfig\":{\"LogConfig\":{\"Type\":\"none\"}}}".utf8)
+    )
+    try jsonFile.validateForCurrentRuntime()
+    #expect(try jsonFile.hostConfiguration.logConfiguration.driver() == .none)
+
+    let unsupported = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data("{\"Image\":\"alpine\",\"HostConfig\":{\"LogConfig\":{\"Type\":\"syslog\"}}}".utf8)
+    )
+    #expect(throws: DockerContainerAPIError.unsupportedHostConfiguration("LogConfig.Type=syslog")) {
+        try unsupported.validateForCurrentRuntime()
+    }
+}
+
+@Test
 func dockerContainerCreatePreservesComposeLabels() throws {
     let request = try JSONDecoder().decode(
         DockerContainerCreateRequest.self,

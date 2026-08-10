@@ -16,6 +16,8 @@ public actor EngineContainerManager {
     private var completedOutput: [ContainerID: ProcessOutput] = [:]
     private var outputWaiters: [ContainerID: [CheckedContinuation<ProcessOutput, Error>]] = [:]
     private var execs: [ExecID: ManagedExec] = [:]
+    private var restartAttempts: [ContainerID: Int] = [:]
+    private var restartTasks: [ContainerID: Task<Void, Never>] = [:]
 
     public init(runtime: any Runtime) {
         self.runtime = runtime
@@ -34,7 +36,20 @@ public actor EngineContainerManager {
         workingDirectory: String? = nil,
         user: String? = nil,
         hostname: String? = nil,
-        mounts: [RuntimeMount] = []
+        mounts: [RuntimeMount] = [],
+        resources: ContainerResourceConfiguration = ContainerResourceConfiguration(),
+        rootfsReadOnly: Bool = false,
+        shmSizeInBytes: UInt64? = nil,
+        sysctls: [String: String] = [:],
+        capAdd: [String] = [],
+        capDrop: [String] = [],
+        noNewPrivileges: Bool = false,
+        initProcess: Bool = false,
+        dnsServers: [String] = [],
+        dnsSearchDomains: [String] = [],
+        dnsOptions: [String] = [],
+        logDriver: ContainerLogDriver = .jsonFile,
+        restartPolicy: ContainerRestartPolicy = ContainerRestartPolicy()
     ) async throws -> ContainerRecord {
         guard records[id] == nil else {
             throw EngineContainerManagerError.duplicateID(id)
@@ -47,7 +62,9 @@ public actor EngineContainerManager {
             try ContainerMount(
                 sourcePath: $0.source.path,
                 destinationPath: $0.destination,
-                readOnly: $0.readOnly
+                readOnly: $0.readOnly,
+                kind: $0.kind == .tmpfs ? .tmpfs : .host,
+                options: $0.options
             )
         }
         let runtimeConfiguration = ContainerRuntimeConfiguration(
@@ -56,7 +73,20 @@ public actor EngineContainerManager {
             workingDirectory: workingDirectory,
             user: user,
             hostname: hostname,
-            mounts: persistedMounts
+            mounts: persistedMounts,
+            resources: resources,
+            rootfsReadOnly: rootfsReadOnly,
+            shmSizeInBytes: shmSizeInBytes,
+            sysctls: sysctls,
+            capAdd: capAdd,
+            capDrop: capDrop,
+            noNewPrivileges: noNewPrivileges,
+            initProcess: initProcess,
+            dnsServers: dnsServers,
+            dnsSearchDomains: dnsSearchDomains,
+            dnsOptions: dnsOptions,
+            logDriver: logDriver,
+            restartPolicy: restartPolicy
         )
         let record = try ContainerRecord(
             id: id,
@@ -78,13 +108,18 @@ public actor EngineContainerManager {
             workingDirectory: runtimeConfiguration.workingDirectory,
             user: runtimeConfiguration.user,
             hostname: runtimeConfiguration.hostname,
-            mounts: runtimeConfiguration.mounts.map {
-                RuntimeMount(
-                    source: URL(fileURLWithPath: $0.sourcePath),
-                    destination: $0.destinationPath,
-                    readOnly: $0.readOnly
-                )
-            }
+            mounts: runtimeConfiguration.mounts.map(Self.runtimeMount(from:)),
+            resources: runtimeConfiguration.resources,
+            rootfsReadOnly: runtimeConfiguration.rootfsReadOnly,
+            shmSizeInBytes: runtimeConfiguration.shmSizeInBytes,
+            sysctls: runtimeConfiguration.sysctls,
+            capAdd: runtimeConfiguration.capAdd,
+            capDrop: runtimeConfiguration.capDrop,
+            noNewPrivileges: runtimeConfiguration.noNewPrivileges,
+            initProcess: runtimeConfiguration.initProcess,
+            dnsServers: runtimeConfiguration.dnsServers,
+            dnsSearchDomains: runtimeConfiguration.dnsSearchDomains,
+            dnsOptions: runtimeConfiguration.dnsOptions
         )
         try await runtime.prepare(specification)
         records[id] = record
@@ -106,7 +141,7 @@ public actor EngineContainerManager {
             throw EngineContainerManagerError.duplicateName(input.name)
         }
         var record = input
-        if record.state == .running || record.state == .paused {
+        if record.state == .running || record.state == .paused || record.state == .restarting {
             try record.markDead()
         }
         let specification = RuntimeSpecification(
@@ -119,13 +154,18 @@ public actor EngineContainerManager {
             workingDirectory: record.runtimeConfiguration.workingDirectory,
             user: record.runtimeConfiguration.user,
             hostname: record.runtimeConfiguration.hostname,
-            mounts: record.runtimeConfiguration.mounts.map {
-                RuntimeMount(
-                    source: URL(fileURLWithPath: $0.sourcePath),
-                    destination: $0.destinationPath,
-                    readOnly: $0.readOnly
-                )
-            }
+            mounts: record.runtimeConfiguration.mounts.map(Self.runtimeMount(from:)),
+            resources: record.runtimeConfiguration.resources,
+            rootfsReadOnly: record.runtimeConfiguration.rootfsReadOnly,
+            shmSizeInBytes: record.runtimeConfiguration.shmSizeInBytes,
+            sysctls: record.runtimeConfiguration.sysctls,
+            capAdd: record.runtimeConfiguration.capAdd,
+            capDrop: record.runtimeConfiguration.capDrop,
+            noNewPrivileges: record.runtimeConfiguration.noNewPrivileges,
+            initProcess: record.runtimeConfiguration.initProcess,
+            dnsServers: record.runtimeConfiguration.dnsServers,
+            dnsSearchDomains: record.runtimeConfiguration.dnsSearchDomains,
+            dnsOptions: record.runtimeConfiguration.dnsOptions
         )
         records[record.id] = record
         specifications[record.id] = specification
@@ -144,8 +184,38 @@ public actor EngineContainerManager {
         try await runtime.networkEndpoint(for: resolve(selector))
     }
 
+    private static func runtimeMount(from mount: ContainerMount) -> RuntimeMount {
+        RuntimeMount(
+            source: URL(fileURLWithPath: mount.sourcePath),
+            destination: mount.destinationPath,
+            readOnly: mount.readOnly,
+            kind: mount.kind == .tmpfs ? .tmpfs : .host,
+            options: mount.options
+        )
+    }
+
     public func statistics(for selector: ContainerSelector) async throws -> RuntimeStatistics {
         try await runtime.statistics(for: resolve(selector))
+    }
+
+    public func updateRestartPolicy(
+        _ policy: ContainerRestartPolicy,
+        for selector: ContainerSelector
+    ) throws -> ContainerRecord {
+        let id = try resolve(selector)
+        guard var record = records[id] else {
+            throw EngineContainerManagerError.notFound(selector)
+        }
+        record.setRestartPolicy(policy)
+        if policy.name == .no {
+            restartTasks.removeValue(forKey: id)?.cancel()
+            restartAttempts.removeValue(forKey: id)
+            if record.state == .restarting {
+                try? record.markExited(code: record.exitCode ?? 0)
+            }
+        }
+        records[id] = record
+        return record
     }
 
     public func start(_ selector: ContainerSelector) async throws -> ContainerRecord {
@@ -154,6 +224,7 @@ public actor EngineContainerManager {
             throw EngineContainerManagerError.notFound(selector)
         }
 
+        restartTasks.removeValue(forKey: id)?.cancel()
         if !prepared.contains(id), let specification = specifications[id] {
             try await runtime.prepare(specification)
             prepared.insert(id)
@@ -169,6 +240,7 @@ public actor EngineContainerManager {
             throw error
         }
         records[id] = record
+        restartAttempts.removeValue(forKey: id)
         observeExit(for: id)
         return record
     }
@@ -179,6 +251,8 @@ public actor EngineContainerManager {
             throw EngineContainerManagerError.notFound(selector)
         }
         exitObservers.removeValue(forKey: id)?.cancel()
+        restartTasks.removeValue(forKey: id)?.cancel()
+        restartAttempts.removeValue(forKey: id)
         if record.state == .running {
             try record.markExited(code: 0)
         }
@@ -195,16 +269,21 @@ public actor EngineContainerManager {
         guard var record = records[id] else {
             throw EngineContainerManagerError.notFound(selector)
         }
-        guard record.state == .running else {
+        guard record.state == .running || record.state == .restarting else {
             throw EngineContainerManagerError.notRunning(id, state: record.state)
         }
 
-        try await runtime.stop(id)
+        exitObservers.removeValue(forKey: id)?.cancel()
+        restartTasks.removeValue(forKey: id)?.cancel()
+        if record.state == .running {
+            try await runtime.stop(id)
+        }
         // Containerization stops a running VM by killing its workload. Its
         // public stop API does not vend that workload's status, so use Docker's
         // conventional forced-termination status until M3's signal path owns it.
         try record.markExited(code: 137)
         records[id] = record
+        restartAttempts.removeValue(forKey: id)
         return record
     }
 
@@ -213,6 +292,8 @@ public actor EngineContainerManager {
         guard var record = records[id] else {
             throw EngineContainerManagerError.notFound(selector)
         }
+        restartTasks.removeValue(forKey: id)?.cancel()
+        exitObservers.removeValue(forKey: id)?.cancel()
         if record.state == .running {
             guard force else {
                 throw EngineContainerManagerError.runningContainerCannotBeRemoved(id)
@@ -220,9 +301,11 @@ public actor EngineContainerManager {
             try await runtime.stop(id)
             try record.markExited(code: 137)
             records[id] = record
+        } else if record.state == .restarting {
+            try record.markExited(code: 137)
+            records[id] = record
         }
         try record.validateRemoval()
-        exitObservers.removeValue(forKey: id)?.cancel()
         completedOutput.removeValue(forKey: id)
         let outputWaiters = outputWaiters.removeValue(forKey: id) ?? []
         for waiter in outputWaiters {
@@ -238,6 +321,7 @@ public actor EngineContainerManager {
         records.removeValue(forKey: id)
         specifications.removeValue(forKey: id)
         prepared.remove(id)
+        restartAttempts.removeValue(forKey: id)
         identifiersByName.removeValue(forKey: record.name)
     }
 
@@ -291,12 +375,26 @@ public actor EngineContainerManager {
     /// Docker selector resolution and prevents routes from bypassing it.
     public func outputStream(for selector: ContainerSelector) async throws -> AsyncStream<ProcessOutputChunk> {
         let id = try resolve(selector)
+        if records[id]?.runtimeConfiguration.logDriver == ContainerLogDriver.none {
+            return AsyncStream { $0.finish() }
+        }
         return try await runtime.outputStream(for: id)
     }
 
     public func outputSnapshot(for selector: ContainerSelector) async throws -> [ProcessOutputChunk] {
         let id = try resolve(selector)
+        if records[id]?.runtimeConfiguration.logDriver == ContainerLogDriver.none {
+            return []
+        }
         return try await runtime.outputSnapshot(for: id)
+    }
+
+    public func logDriver(for selector: ContainerSelector) throws -> ContainerLogDriver {
+        let id = try resolve(selector)
+        guard let record = records[id] else {
+            throw EngineContainerManagerError.notFound(selector)
+        }
+        return record.runtimeConfiguration.logDriver
     }
 
     public func writeStdin(_ data: Data, to selector: ContainerSelector) async throws {
@@ -433,6 +531,7 @@ public actor EngineContainerManager {
 
     private func recordRuntimeExit(for id: ContainerID, output: ProcessOutput) {
         exitObservers.removeValue(forKey: id)
+        restartTasks.removeValue(forKey: id)?.cancel()
         completedOutput[id] = output
         let waiters = outputWaiters.removeValue(forKey: id) ?? []
         for waiter in waiters {
@@ -442,7 +541,47 @@ public actor EngineContainerManager {
             return
         }
         try? record.markExited(code: output.exitCode)
+        let attempt = (restartAttempts[id] ?? 0) + 1
+        let shouldRestart = record.runtimeConfiguration.restartPolicy.shouldRestart(
+            exitCode: output.exitCode,
+            attempt: attempt
+        )
+        if shouldRestart {
+            try? record.markRestarting()
+            restartAttempts[id] = attempt
+        } else {
+            restartAttempts.removeValue(forKey: id)
+        }
         records[id] = record
+        guard shouldRestart else { return }
+
+        let runtime = runtime
+        restartTasks[id] = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
+                await self?.restartAfterExit(id, runtime: runtime)
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func restartAfterExit(_ id: ContainerID, runtime: any Runtime) async {
+        restartTasks.removeValue(forKey: id)
+        guard var record = records[id], record.state == .restarting else { return }
+        do {
+            try await runtime.restart(id)
+            try record.markRunning()
+            records[id] = record
+            completedOutput.removeValue(forKey: id)
+            observeExit(for: id)
+        } catch {
+            try? record.markDead()
+            records[id] = record
+        }
     }
 
     private func recordRuntimeFailure(for id: ContainerID) {

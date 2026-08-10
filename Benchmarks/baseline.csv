@@ -1,0 +1,22 @@
+timestamp,operation,wall_seconds,client_max_rss_mib,notes
+2026-08-09,image pull alpine:3.20,0.64,45.2,live ARM64 daemon
+2026-08-09,compose up --build,1.29,70.6,live ARM64 daemon
+2026-08-09,compose ps,0.07,49.9,live ARM64 daemon
+2026-08-09,compose exec,0.09,45.9,live ARM64 daemon
+2026-08-09,compose logs,0.07,49.7,live ARM64 daemon
+2026-08-09,compose down -v,0.14,49.4,live ARM64 daemon
+2026-08-09,Docker API version,0.02,45.6,live ARM64 daemon
+2026-08-09,volume create,0.02,45.8,live ARM64 daemon
+2026-08-09,container create + native preparation,0.05,44.9,live ARM64 daemon
+2026-08-09,container start + native process launch,0.30,45.3,live ARM64 daemon
+2026-08-09,container exec,0.045,46.0,live ARM64 daemon
+2026-08-09,container logs,0.02,45.5,live ARM64 daemon
+2026-08-09,container stop + native teardown,0.06,45.9,live ARM64 daemon
+2026-08-09,container metadata removal,0.02,46.0,live ARM64 daemon
+2026-08-09,compose up --build scale=1,0.83,60.3,live ARM64 daemon; resource-aware fixture; warm BuildKit
+2026-08-09,compose ps,0.07,50.1,live ARM64 daemon; resource-aware fixture
+2026-08-09,compose exec,0.09,45.8,live ARM64 daemon; resource-aware fixture
+2026-08-09,compose logs,0.07,49.7,live ARM64 daemon; resource-aware fixture
+2026-08-09,compose down -v,0.10,49.9,live ARM64 daemon; resource-aware fixture
+2026-08-09,container inspect resources,0.02,45.1,live ARM64 daemon; memory/cpus/read-only/tmpfs
+2026-08-09,container stats snapshot,0.02,45.4,live ARM64 daemon; memory/cpus/read-only/tmpfs

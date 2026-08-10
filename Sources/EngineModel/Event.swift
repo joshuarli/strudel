@@ -5,6 +5,7 @@ public enum EngineEventAction: String, Codable, Sendable {
     case start
     case stop
     case destroy
+    case update
 }
 
 public struct EngineEvent: Encodable, Equatable, Sendable {

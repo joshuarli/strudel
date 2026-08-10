@@ -22,6 +22,12 @@ peak resident memory, not the Strudel daemon's memory. The pull and Compose
 build include registry/cache effects and should not be read as pure
 orchestration overhead.
 
+`Scripts/benchmark.sh` can record the same measurements as CSV by passing
+`RESULTS_FILE=/path/to/run.csv`; the checked-in summary is in
+`[baseline.csv](baseline.csv)`. The runner also exercises create-time memory,
+fractional CPU, read-only rootfs, tmpfs, `inspect`, `stats --no-stream`,
+timestamped/tail logs, and Compose's equivalent resource settings.
+
 ## Reference measurements
 
 The successful live run measured the following warm-ish path:
@@ -42,6 +48,12 @@ The successful live run measured the following warm-ish path:
 | Container logs | 0.02 s | 45.5 MiB |
 | Container stop + native teardown | 0.06 s | 45.9 MiB |
 | Container metadata removal | 0.02 s | 46.0 MiB |
+
+The resource-aware runner pass additionally measured Compose `up --build` at
+0.83 s, Compose `ps` at 0.07 s, Compose `exec` at 0.09 s, Compose `logs` at
+0.07 s, Compose `down -v` at 0.10 s, and direct `inspect`/`stats` at 0.02 s
+each. These are a separate warm-cache pass, not a replacement for the original
+reference table.
 
 The direct Containerization spike measured 6.37 s wall time and 51.2 MiB
 client max RSS. It is a deliberately rough comparison: it includes its own

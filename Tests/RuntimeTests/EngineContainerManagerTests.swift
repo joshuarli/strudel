@@ -111,6 +111,94 @@ func containerManagerRestoresAStoppedSpecificationAndPreparesItBeforeStart() asy
     #expect(await runtime.operations == [.prepare, .start])
 }
 
+@Test
+func containerManagerPersistsAndPreparesRequestedResourcesAndIsolation() async throws {
+    let runtime = TestRuntime(exitCode: 0)
+    let manager = EngineContainerManager(runtime: runtime)
+    let resources = ContainerResourceConfiguration(memoryInBytes: 536_870_912, cpus: 2)
+
+    let record = try await manager.create(
+        id: ContainerID("container-resources"),
+        name: ContainerName("resources"),
+        image: ImageReference("alpine"),
+        command: ["sleep", "30"],
+        mounts: [RuntimeMount.tmpfs(destination: "/run", options: ["size=8m"])],
+        resources: resources,
+        rootfsReadOnly: true,
+        shmSizeInBytes: 134_217_728,
+        sysctls: ["net.ipv4.ip_forward": "1"],
+        capAdd: ["NET_ADMIN"],
+        capDrop: ["MKNOD"],
+        noNewPrivileges: true,
+        initProcess: true,
+        dnsServers: ["1.1.1.1"]
+    )
+
+    #expect(record.runtimeConfiguration.resources == resources)
+    #expect(record.runtimeConfiguration.rootfsReadOnly)
+    #expect(record.runtimeConfiguration.mounts.first?.kind == .tmpfs)
+    let specification = try #require(await runtime.preparedSpecifications.last)
+    #expect(specification.resources == resources)
+    #expect(specification.rootfsReadOnly)
+    #expect(specification.shmSizeInBytes == 134_217_728)
+    #expect(specification.sysctls["net.ipv4.ip_forward"] == "1")
+    #expect(specification.capAdd == ["NET_ADMIN"])
+    #expect(specification.noNewPrivileges)
+    #expect(specification.initProcess)
+    #expect(specification.dnsServers == ["1.1.1.1"])
+}
+
+@Test
+func containerManagerUpdatesOnlyTheEngineOwnedRestartPolicy() async throws {
+    let runtime = TestRuntime(exitCode: 0)
+    let manager = EngineContainerManager(runtime: runtime)
+    let resources = ContainerResourceConfiguration(memoryInBytes: 536_870_912, cpus: 2)
+    let id = ContainerID("container-policy")
+    _ = try await manager.create(
+        id: id,
+        name: ContainerName("policy"),
+        image: ImageReference("alpine"),
+        command: ["sleep", "30"],
+        resources: resources
+    )
+
+    let updated = try await manager.updateRestartPolicy(
+        ContainerRestartPolicy(name: .onFailure, maximumRetryCount: 3),
+        for: .id(id)
+    )
+
+    #expect(updated.runtimeConfiguration.restartPolicy.name == .onFailure)
+    #expect(updated.runtimeConfiguration.restartPolicy.maximumRetryCount == 3)
+    #expect(updated.runtimeConfiguration.resources == resources)
+    #expect((try await manager.inspect(.id(id))).runtimeConfiguration.restartPolicy.name == .onFailure)
+}
+
+@Test
+func containerManagerHonorsOnFailureRetryLimitAndReportsRestarting() async throws {
+    let runtime = TestRuntime(exitCode: 1, supportsRestart: true)
+    let manager = EngineContainerManager(runtime: runtime)
+    let id = ContainerID("container-restart")
+    _ = try await manager.create(
+        id: id,
+        name: ContainerName("restart"),
+        image: ImageReference("alpine"),
+        command: ["false"],
+        restartPolicy: ContainerRestartPolicy(name: .onFailure, maximumRetryCount: 1)
+    )
+    _ = try await manager.start(.id(id))
+
+    try await Task.sleep(for: .milliseconds(150))
+    let restarted = try await eventually {
+        await runtime.operations.contains(.restart)
+    }
+    #expect(restarted)
+    let stopped = try await eventually {
+        try await manager.inspect(.id(id)).state == .exited
+    }
+    #expect(stopped)
+    #expect(try await manager.inspect(.id(id)).exitCode == 1)
+}
+
 private func eventually(
     attempts: Int = 50,
     _ condition: @escaping @Sendable () async throws -> Bool
@@ -119,7 +207,7 @@ private func eventually(
         if try await condition() {
             return true
         }
-        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(5))
     }
     return false
 }
@@ -128,6 +216,7 @@ private actor TestRuntime: Runtime {
     enum Operation: Equatable, Sendable {
         case prepare
         case start
+        case restart
         case wait
         case stop
         case destroy
@@ -136,26 +225,36 @@ private actor TestRuntime: Runtime {
     private let exitCode: Int32
     private let waitForever: Bool
     private let outputChunks: [ProcessOutputChunk]
+    private let supportsRestart: Bool
     private(set) var operations: [Operation] = []
+    private(set) var preparedSpecifications: [RuntimeSpecification] = []
 
     init(
         exitCode: Int32,
         waitForever: Bool = false,
-        outputChunks: [ProcessOutputChunk] = []
+        outputChunks: [ProcessOutputChunk] = [],
+        supportsRestart: Bool = false
     ) {
         self.exitCode = exitCode
         self.waitForever = waitForever
         self.outputChunks = outputChunks
+        self.supportsRestart = supportsRestart
     }
 
     func prepare(_ specification: RuntimeSpecification) async throws {
-        _ = specification
+        preparedSpecifications.append(specification)
         operations.append(.prepare)
     }
 
     func start(_ containerID: ContainerID) async throws {
         _ = containerID
         operations.append(.start)
+    }
+
+    func restart(_ containerID: ContainerID) async throws {
+        _ = containerID
+        guard supportsRestart else { throw RuntimeError.notImplemented }
+        operations.append(.restart)
     }
 
     func wait(_ containerID: ContainerID) async throws -> ProcessOutput {

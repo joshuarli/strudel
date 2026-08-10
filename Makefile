@@ -19,11 +19,14 @@ COMPOSE_ARGS ?= up --build -d
 ITERATIONS ?= 3
 BENCHMARK_COMPOSE ?= 1
 BENCHMARK_PULL ?= 1
+COMPOSE_SCALE ?= 1
+STATS_ENABLED ?= 1
 NATIVE_BENCHMARK_STATE_DIR ?= $(STATE_DIR)/benchmark-native
 PROFILE_DIR ?= .build/profiles
 PROFILE_SECONDS ?= 20
 PROFILE_TEMPLATE ?= Time Profiler
 PROFILE_COMPOSE ?= 0
+RESULTS_FILE ?=
 
 .DEFAULT_GOAL := help
 
@@ -40,6 +43,7 @@ help:
 		'make builder     Register Strudel BuildKit as a remote builder' \
 		'make compose     Run Compose with Strudel and the remote builder' \
 		'make benchmark   Measure pull, Docker lifecycle, and Compose operations' \
+		'make benchmark COMPOSE_SCALE=10  Measure Compose fan-out' \
 		'make benchmark-native  Time the direct Containerization baseline' \
 		'make profile     Record a Time Profiler or Allocations trace' \
 		'make spike       Run the direct Containerization lifecycle proof'
@@ -111,7 +115,10 @@ benchmark: sign
 		PULL_IMAGE="$(PULL_IMAGE)" \
 		ITERATIONS="$(ITERATIONS)" \
 		BENCHMARK_COMPOSE="$(BENCHMARK_COMPOSE)" \
-		BENCHMARK_PULL="$(BENCHMARK_PULL)"
+		BENCHMARK_PULL="$(BENCHMARK_PULL)" \
+		COMPOSE_SCALE="$(COMPOSE_SCALE)" \
+		STATS_ENABLED="$(STATS_ENABLED)" \
+		RESULTS_FILE="$(RESULTS_FILE)"
 
 benchmark-run:
 	@if [ "$(BENCHMARK_COMPOSE)" = "1" ]; then \
@@ -124,6 +131,9 @@ benchmark-run:
 	ITERATIONS="$(ITERATIONS)" \
 	COMPOSE_ENABLED="$(BENCHMARK_COMPOSE)" \
 	PULL_ENABLED="$(BENCHMARK_PULL)" \
+	COMPOSE_SCALE="$(COMPOSE_SCALE)" \
+	STATS_ENABLED="$(STATS_ENABLED)" \
+		RESULTS_FILE="$(RESULTS_FILE)" \
 		./Scripts/benchmark.sh
 
 benchmark-native: sign

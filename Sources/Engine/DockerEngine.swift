@@ -67,6 +67,9 @@ public actor DockerEngine {
         let record = try await networks.create(
             name: configuration.name,
             subnet: configuration.subnet,
+            allocationSubnet: configuration.allocationSubnet,
+            reservedAddresses: configuration.reservedAddresses,
+            auxiliaryAddresses: configuration.auxiliaryAddresses,
             labels: configuration.labels
         )
         try? await stateStore?.save(record)
@@ -324,6 +327,7 @@ public actor DockerEngine {
     }
 
     public func create(_ request: DockerContainerCreateRequest, requestedName: String?) async throws -> DockerContainerCreateResponse {
+        try request.validateForCurrentRuntime()
         guard request.networkingConfig.count <= 1 else {
             throw DockerEngineError.multipleNetworkAttachmentsUnsupported
         }
@@ -384,10 +388,20 @@ public actor DockerEngine {
                 try? await stateStore?.save(updated)
             }
         }
-        let hostEntries: [RuntimeHostEntry] = if let network {
+        let networkHostEntries: [RuntimeHostEntry] = if let network {
             await runtimeHostEntries(for: network)
         } else {
             []
+        }
+        let hostEntries = networkHostEntries + (try extraHostEntries(from: request.hostConfiguration.extraHosts))
+        let resources = ContainerResourceConfiguration(
+            memoryInBytes: request.hostConfiguration.memoryBytes.flatMap { $0 > 0 ? UInt64($0) : nil },
+            cpus: request.hostConfiguration.nanoCPUs.flatMap { $0 > 0 ? max(1, Int($0 / 1_000_000_000)) : nil },
+            nanoCPUs: request.hostConfiguration.nanoCPUs.flatMap { $0 > 0 ? $0 : nil }
+        )
+        let noNewPrivileges = request.hostConfiguration.securityOptions.contains { option in
+            let normalized = option.lowercased().replacingOccurrences(of: "_", with: "-")
+            return normalized == "no-new-privileges" || normalized == "no-new-privileges=true"
         }
         let record: ContainerRecord
         do {
@@ -404,7 +418,20 @@ public actor DockerEngine {
                 workingDirectory: request.workingDirectory,
                 user: request.user,
                 hostname: request.hostname,
-                mounts: mounts
+                mounts: mounts,
+                resources: resources,
+                rootfsReadOnly: request.hostConfiguration.readOnlyRootfs,
+                shmSizeInBytes: request.hostConfiguration.shmSizeBytes.flatMap { $0 > 0 ? UInt64($0) : nil },
+                sysctls: request.hostConfiguration.sysctls,
+                capAdd: request.hostConfiguration.capAdd,
+                capDrop: request.hostConfiguration.capDrop,
+                noNewPrivileges: noNewPrivileges,
+                initProcess: request.hostConfiguration.initProcess,
+                dnsServers: request.hostConfiguration.dnsServers,
+                dnsSearchDomains: request.hostConfiguration.dnsSearchDomains,
+                dnsOptions: request.hostConfiguration.dnsOptions,
+                logDriver: try request.hostConfiguration.logConfiguration.driver(),
+                restartPolicy: try request.hostConfiguration.restartPolicy.configuration()
             )
         } catch {
             if let network { try? await networks.detach(containerID: id, from: network.id) }
@@ -468,6 +495,35 @@ public actor DockerEngine {
         try? await stateStore?.save(record)
         await events.publish(EngineEvent(action: .stop, containerID: record.id))
         await events.publish(EngineEvent(action: .start, containerID: record.id))
+    }
+
+    public func update(
+        _ identifier: String,
+        request: DockerContainerUpdateRequest
+    ) async throws -> DockerContainerUpdateResponse {
+        let fixedResources = Self.requestedFixedResources(request)
+        guard request.restartPolicy != nil || !fixedResources.isEmpty else {
+            throw DockerEngineError.nothingToUpdate
+        }
+        if request.restartPolicy == nil, !fixedResources.isEmpty {
+            throw DockerEngineError.fixedResources(fixedResources)
+        }
+
+        var warnings: [String] = []
+        if let restartPolicy = request.restartPolicy {
+            let record = try await containers.updateRestartPolicy(
+                try restartPolicy.configuration(),
+                for: try await selector(for: identifier)
+            )
+            try? await stateStore?.save(record)
+            await events.publish(EngineEvent(action: .update, containerID: record.id))
+        }
+        if !fixedResources.isEmpty {
+            warnings.append(
+                "Ignored \(fixedResources.joined(separator: ", ")): Apple Container VM resources are fixed at create time"
+            )
+        }
+        return DockerContainerUpdateResponse(warnings: warnings)
     }
 
     public func kill(_ identifier: String, signal: DockerSignal) async throws {
@@ -647,7 +703,11 @@ public actor DockerEngine {
     /// Streams Docker's multiplexed log frames over a chunked HTTP body. A
     /// non-following client receives the captured history; a following client
     /// remains subscribed until the native process exits.
-    public func streamLogs(_ identifier: String, follow: Bool, connection: HTTPConnection) async -> HTTPResponse? {
+    public func streamLogs(
+        _ identifier: String,
+        request: DockerLogsRequest,
+        connection: HTTPConnection
+    ) async -> HTTPResponse? {
         let selector: ContainerSelector
         let io: ContainerIOConfiguration
         do {
@@ -659,16 +719,26 @@ public actor DockerEngine {
 
         do {
             try connection.write(Data(Self.logsResponseHeader.utf8))
-            if follow {
+            let snapshot = try await containers.outputSnapshot(for: selector)
+            let backlog = Self.filteredLogs(snapshot, request: request)
+            if request.follow {
+                for chunk in backlog {
+                    try connection.write(Self.chunk(Self.encodedLogChunk(chunk, io: io, timestamps: request.timestamps)))
+                }
                 let output = try await containers.outputStream(for: selector)
+                var skippedHistory = 0
                 for await chunk in output {
-                    let bytes = io.terminal ? chunk.data : DockerLogFrame(stream: chunk.dockerStream, payload: chunk.data).encoded()
+                    if skippedHistory < snapshot.count {
+                        skippedHistory += 1
+                        continue
+                    }
+                    guard Self.includeLogChunk(chunk, request: request) else { continue }
+                    let bytes = Self.encodedLogChunk(chunk, io: io, timestamps: request.timestamps)
                     try connection.write(Self.chunk(bytes))
                 }
             } else {
-                let output = try await containers.outputSnapshot(for: selector)
-                for chunk in output {
-                    let bytes = io.terminal ? chunk.data : DockerLogFrame(stream: chunk.dockerStream, payload: chunk.data).encoded()
+                for chunk in backlog {
+                    let bytes = Self.encodedLogChunk(chunk, io: io, timestamps: request.timestamps)
                     try connection.write(Self.chunk(bytes))
                 }
             }
@@ -678,6 +748,53 @@ public actor DockerEngine {
             // terminate on transport/runtime failure rather than corrupt it.
         }
         return nil
+    }
+
+    static func includeLogChunk(_ chunk: ProcessOutputChunk, request: DockerLogsRequest) -> Bool {
+        switch chunk.stream {
+        case .stdout where !request.stdout, .stderr where !request.stderr:
+            return false
+        default: break
+        }
+        if let since = request.since, chunk.timestamp < since { return false }
+        if let until = request.until, chunk.timestamp > until { return false }
+        return true
+    }
+
+    static func filteredLogs(
+        _ chunks: [ProcessOutputChunk],
+        request: DockerLogsRequest
+    ) -> [ProcessOutputChunk] {
+        let filtered = chunks.filter { includeLogChunk($0, request: request) }
+        guard let tail = request.tail else { return filtered }
+        guard tail > 0 else { return [] }
+        var lines: [(ProcessOutputChunk, Data)] = []
+        for chunk in filtered {
+            let pieces = chunk.data.split(separator: 10, omittingEmptySubsequences: false)
+            for (index, piece) in pieces.enumerated() {
+                if piece.isEmpty && index == pieces.count - 1 { continue }
+                var data = Data(piece)
+                if index < pieces.count - 1 { data.append(10) }
+                lines.append((chunk, data))
+            }
+        }
+        return lines.suffix(tail).map { ProcessOutputChunk(stream: $0.0.stream, data: $0.1, timestamp: $0.0.timestamp) }
+    }
+
+    static func encodedLogChunk(
+        _ chunk: ProcessOutputChunk,
+        io: ContainerIOConfiguration,
+        timestamps: Bool
+    ) -> Data {
+        var data = chunk.data
+        if timestamps {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let prefix = Data((formatter.string(from: chunk.timestamp) + " ").utf8)
+            data = prefix + data
+        }
+        if io.terminal { return data }
+        return DockerLogFrame(stream: chunk.dockerStream, payload: data).encoded()
     }
 
     public func inspect(_ identifier: String) async throws -> DockerContainerInspection {
@@ -742,6 +859,21 @@ public actor DockerEngine {
 
     private func selector(for identifier: String) async throws -> ContainerSelector {
         try await containers.selector(matching: identifier)
+    }
+
+    private static func requestedFixedResources(_ request: DockerContainerUpdateRequest) -> [String] {
+        var fields: [String] = []
+        if request.memoryBytes != nil { fields.append("Memory") }
+        if request.memorySwapBytes != nil { fields.append("MemorySwap") }
+        if request.memoryReservationBytes != nil { fields.append("MemoryReservation") }
+        if request.nanoCPUs != nil { fields.append("NanoCpus") }
+        if request.cpuShares != nil { fields.append("CpuShares") }
+        if request.cpuPeriod != nil { fields.append("CpuPeriod") }
+        if request.cpuQuota != nil { fields.append("CpuQuota") }
+        if request.cpusetCPUs != nil { fields.append("CpusetCpus") }
+        if request.pidsLimit != nil { fields.append("PidsLimit") }
+        if request.blkioWeight != nil { fields.append("BlkioWeight") }
+        return fields
     }
 
     private func beginHealthcheck(for id: ContainerID) {
@@ -822,7 +954,14 @@ public actor DockerEngine {
             let destination = try ContainerPath(mount.target)
             switch mount.type {
             case .tmpfs:
-                throw DockerEngineError.unsupportedMountType(.tmpfs)
+                var options: [String] = []
+                if let size = mount.tmpfsSizeBytes, size > 0 {
+                    options.append("size=\((size + 1023) / 1024)k")
+                }
+                if let mode = mount.tmpfsMode {
+                    options.append("mode=\(String(mode, radix: 8))")
+                }
+                try append(.tmpfs(destination: destination.rawValue, options: options))
             case .bind:
                 guard mount.source.hasPrefix("/") else {
                     throw DockerEngineError.invalidMount(mount.source)
@@ -847,7 +986,24 @@ public actor DockerEngine {
                 try append(RuntimeMount(source: volume.mountPath.url, destination: destination.rawValue, readOnly: mount.readOnly))
             }
         }
+        for (rawDestination, rawOptions) in request.hostConfiguration.tmpfs.sorted(by: { $0.key < $1.key }) {
+            let destination = try ContainerPath(rawDestination)
+            let options = rawOptions.split(separator: ",", omittingEmptySubsequences: true).map(String.init)
+            try append(.tmpfs(destination: destination.rawValue, options: options))
+        }
         return mounts
+    }
+
+    private func extraHostEntries(from rawEntries: [String]) throws -> [RuntimeHostEntry] {
+        try rawEntries.map { rawEntry in
+            let components = rawEntry.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard components.count == 2,
+                  !components[0].isEmpty,
+                  let address = try? IPv4Address(String(components[1])) else {
+                throw DockerEngineError.invalidExtraHost(rawEntry)
+            }
+            return RuntimeHostEntry(address: address, hostnames: [String(components[0])])
+        }
     }
 
     private func activatePublishedPorts(for id: ContainerID) async throws {
@@ -896,7 +1052,13 @@ public actor DockerEngine {
                 configurations: [
                     DockerNetworkIPAMConfigurationResponse(
                         subnet: record.subnet.description,
-                        gateway: record.subnet.gateway.description
+                        gateway: record.subnet.gateway.description,
+                        ipRange: record.allocationSubnet?.description,
+                        auxiliaryAddresses: record.auxiliaryAddresses.mapValues(\.description).merging(
+                            Dictionary(uniqueKeysWithValues: record.reservedAddresses.map {
+                                ("reserved-\($0.description)", $0.description)
+                            })
+                        ) { existing, _ in existing }
                     )
                 ]
             ),
@@ -939,19 +1101,25 @@ public actor DockerEngine {
                 throw DockerEngineError.invalidNetworkConfiguration
             }
             if let configuration = ipam.configurations.first {
-                guard configuration.ipRange == nil, configuration.auxiliaryAddresses.isEmpty else {
-                    throw DockerEngineError.unsupportedNetworkFeature(.ipRangeOrAuxiliaryAddress)
-                }
                 guard let cidr = configuration.subnet else {
                     throw DockerEngineError.invalidNetworkConfiguration
                 }
                 let parsedSubnet = try IPv4Subnet(cidr: cidr)
+                let allocationSubnet = try configuration.ipRange.map(IPv4Subnet.init(cidr:))
+                let auxiliaryAddresses = try configuration.auxiliaryAddresses.mapValues(IPv4Address.init)
                 if let rawGateway = configuration.gateway {
                     guard try IPv4Address(rawGateway) == parsedSubnet.gateway else {
                         throw DockerEngineError.invalidNetworkConfiguration
                     }
                 }
-                subnet = parsedSubnet
+                return NetworkConfiguration(
+                    name: try NetworkName(request.name),
+                    subnet: parsedSubnet,
+                    allocationSubnet: allocationSubnet,
+                    reservedAddresses: [],
+                    auxiliaryAddresses: auxiliaryAddresses,
+                    labels: NetworkLabels(request.labels)
+                )
             } else {
                 subnet = nil
             }
@@ -962,6 +1130,9 @@ public actor DockerEngine {
         return NetworkConfiguration(
             name: try NetworkName(request.name),
             subnet: subnet,
+            allocationSubnet: nil,
+            reservedAddresses: [],
+            auxiliaryAddresses: [:],
             labels: NetworkLabels(request.labels)
         )
     }
@@ -999,7 +1170,7 @@ public actor DockerEngine {
                 status: record.state.rawValue,
                 running: record.state == .running,
                 paused: record.state == .paused,
-                restarting: false,
+                restarting: record.state == .restarting,
                 dead: record.state == .dead,
                 exitCode: record.exitCode ?? 0,
                 startedAt: record.startedAt.map(Self.format) ?? Self.zeroTimestamp,
@@ -1013,6 +1184,28 @@ public actor DockerEngine {
                 tty: record.io.terminal,
                 openStdin: record.io.openStdin,
                 labels: record.labels
+            ),
+            hostConfiguration: DockerContainerHostConfiguration(
+                memory: Int64(record.runtimeConfiguration.resources.memoryInBytes ?? 0),
+                nanoCPUs: record.runtimeConfiguration.resources.nanoCPUs ?? 0,
+                shmSize: Int64(record.runtimeConfiguration.shmSizeInBytes ?? 64 * 1024 * 1024),
+                readOnlyRootfs: record.runtimeConfiguration.rootfsReadOnly,
+                sysctls: record.runtimeConfiguration.sysctls,
+                capAdd: record.runtimeConfiguration.capAdd,
+                capDrop: record.runtimeConfiguration.capDrop,
+                securityOptions: record.runtimeConfiguration.noNewPrivileges ? ["no-new-privileges"] : [],
+                initProcess: record.runtimeConfiguration.initProcess,
+                tmpfs: Dictionary(uniqueKeysWithValues: record.runtimeConfiguration.mounts.compactMap { mount in
+                    guard mount.kind == .tmpfs, mount.destinationPath != "/dev/shm" else { return nil }
+                    return (mount.destinationPath, mount.options.joined(separator: ","))
+                }),
+                logConfiguration: DockerLogConfiguration(
+                    type: record.runtimeConfiguration.logDriver == .none ? "none" : "json-file"
+                ),
+                restartPolicy: DockerRestartPolicy(
+                    name: record.runtimeConfiguration.restartPolicy.name.dockerName,
+                    maximumRetryCount: record.runtimeConfiguration.restartPolicy.maximumRetryCount
+                )
             ),
             networkSettings: networkSettings
         )
@@ -1039,6 +1232,7 @@ public actor DockerEngine {
         case .created: "Created"
         case .running: "Up"
         case .paused: "Up (Paused)"
+        case .restarting: "Restarting"
         case .exited: "Exited (\(record.exitCode ?? 0))"
         case .dead: "Dead"
         }
@@ -1215,6 +1409,9 @@ private extension ProcessOutputChunk {
 private struct NetworkConfiguration: Sendable {
     let name: NetworkName
     let subnet: IPv4Subnet?
+    let allocationSubnet: IPv4Subnet?
+    let reservedAddresses: Set<IPv4Address>
+    let auxiliaryAddresses: [String: IPv4Address]
     let labels: NetworkLabels
 }
 
@@ -1244,6 +1441,9 @@ public enum DockerEngineError: Error, Sendable {
     case publishedPortsRequireNetworkingDataPlane
     case invalidMount(String)
     case unsupportedMountType(DockerMountType)
+    case invalidExtraHost(String)
+    case fixedResources([String])
+    case nothingToUpdate
 
     // DO NOT REMOVE: retained names for the original native-vmnet gate.
     // case publishedPortsRequireNetworkRuntime
@@ -1558,6 +1758,14 @@ public enum DockerEngineRoutes {
                 return dockerResponse(for: error)
             }
         }
+        await router.register(method: .post, path: "/containers/{id}/update") { request in
+            do {
+                let update = try JSONDecoder().decode(DockerContainerUpdateRequest.self, from: request.body)
+                return .json(value: try await engine.update(request.pathParameters["id"]!, request: update))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
         await router.register(method: .post, path: "/containers/{id}/kill") { request in
             do {
                 try await engine.kill(
@@ -1577,11 +1785,16 @@ public enum DockerEngineRoutes {
             await engine.streamWait(request.pathParameters["id"]!, connection: connection)
         }
         await router.registerStreaming(method: .get, path: "/containers/{id}/logs") { request, connection in
-            await engine.streamLogs(
-                request.pathParameters["id"]!,
-                follow: request.boolQueryValue(named: "follow"),
-                connection: connection
-            )
+            do {
+                let logs = try DockerLogsRequest(queryItems: request.queryItems)
+                return await engine.streamLogs(
+                    request.pathParameters["id"]!,
+                    request: logs,
+                    connection: connection
+                )
+            } catch {
+                return dockerResponse(for: error)
+            }
         }
         await router.register(method: .delete, path: "/containers/{id}") { request in
             do {
@@ -1762,6 +1975,8 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 409, value: DockerError("cannot remove a running container"))
     case EngineContainerManagerError.notRunning:
         return .json(status: 304, value: DockerError("container is not running"))
+    case AppleRuntimeError.invalidCapability(let capability):
+        return .json(status: 400, value: DockerError("invalid capability: " + capability))
     case NetworkManagerError.notFound:
         return .json(status: 404, value: DockerError("network not found"))
     case NetworkManagerError.nameInUse:
@@ -1787,6 +2002,9 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 400, value: DockerError("network feature \(feature.message) is not supported"))
     case DockerEngineError.invalidNetworkConfiguration, NetworkNameError.invalid, IPv4AddressError.invalid, IPv4SubnetError.invalid, IPv4SubnetError.hostBitsSet:
         return .json(status: 400, value: DockerError("invalid network configuration"))
+    case NetworkRecordError.allocationRangeOutsideSubnet,
+         NetworkRecordError.reservedAddressOutsideSubnet:
+        return .json(status: 400, value: DockerError("invalid network IPAM configuration"))
     case DockerEngineError.unsupportedNetworkMode(let mode):
         return .json(status: 400, value: DockerError("network mode " + mode + " is not supported"))
     case DockerEngineError.multipleNetworkAttachmentsUnsupported:
@@ -1797,6 +2015,15 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 400, value: DockerError("invalid mount: " + mount))
     case DockerEngineError.unsupportedMountType(let type):
         return .json(status: 400, value: DockerError("mount type " + type.rawValue + " is not supported"))
+    case DockerEngineError.invalidExtraHost(let host):
+        return .json(status: 400, value: DockerError("invalid extra host: " + host))
+    case DockerEngineError.fixedResources(let fields):
+        return .json(
+            status: 400,
+            value: DockerError("Cannot update \(fields.joined(separator: ", ")): Apple Container VM resources are fixed at create time")
+        )
+    case DockerEngineError.nothingToUpdate:
+        return .json(status: 400, value: DockerError("Nothing to update"))
     case let error as DockerVolumeAPIError:
         switch error {
         case .unsupportedDriver(let driver):
@@ -1819,10 +2046,8 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 409, value: DockerError("port " + String(port) + " is already allocated"))
     case PortForwarderError.invalidContainerPort, PortForwarderError.listenerDidNotBind:
         return .json(status: 400, value: DockerError("invalid published port"))
-    case DockerContainerAPIError.invalidPortBinding:
-        return .json(status: 400, value: DockerError("invalid port binding"))
-    case DockerContainerAPIError.unsupportedPublishedHostAddress(let address):
-        return .json(status: 400, value: DockerError("published host address \(address) is not supported; use 127.0.0.1"))
+    case let error as DockerContainerAPIError:
+        return .json(status: 400, value: DockerError(error.message))
     default:
         return .json(status: 500, value: DockerError("internal engine error"))
     }

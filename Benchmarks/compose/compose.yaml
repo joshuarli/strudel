@@ -4,6 +4,11 @@ services:
     build:
       context: .
     command: ["sh", "-c", "printf 'compose-benchmark\\n'; printf 'persistent-data\\n' > /data/message; while :; do sleep 1; done"]
+    mem_limit: 256m
+    cpus: "1.0"
+    read_only: true
+    tmpfs:
+      - /run:size=8m,noexec
     volumes:
       - benchmark-data:/data
 

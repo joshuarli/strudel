@@ -41,6 +41,9 @@ public actor NetworkManager {
     public func create(
         name: NetworkName,
         subnet: IPv4Subnet? = nil,
+        allocationSubnet: IPv4Subnet? = nil,
+        reservedAddresses: Set<IPv4Address> = [],
+        auxiliaryAddresses: [String: IPv4Address] = [:],
         labels: NetworkLabels = NetworkLabels()
     ) throws -> NetworkRecord {
         let selectedSubnet = try subnet ?? nextDefaultSubnet()
@@ -48,6 +51,9 @@ public actor NetworkManager {
             id: NetworkID(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()),
             name: name,
             subnet: selectedSubnet,
+            allocationSubnet: allocationSubnet,
+            reservedAddresses: reservedAddresses,
+            auxiliaryAddresses: auxiliaryAddresses,
             labels: labels
         )
         try insert(network)
@@ -84,7 +90,11 @@ public actor NetworkManager {
             throw NetworkManagerError.notFound(networkID)
         }
         let allocated = Set(network.attachments.values.map(\.ipv4Address))
-        let address = try requestedAddress ?? IPAddressPool(subnet: network.subnet).nextAvailable(excluding: allocated)
+        let address = try requestedAddress ?? IPAddressPool(
+            subnet: network.subnet,
+            allocationSubnet: network.allocationSubnet,
+            reservedAddresses: network.reservedAddresses
+        ).nextAvailable(excluding: allocated)
         let attachment = NetworkAttachment(
             containerID: containerID,
             containerName: containerName,

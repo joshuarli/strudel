@@ -15,9 +15,10 @@ public struct ImageReference: Hashable, Codable, Sendable, CustomStringConvertib
     public func canonicalDockerReference() -> ImageReference {
         let originalComponents = rawValue.split(separator: "/", omittingEmptySubsequences: false)
         let firstOriginalComponent = originalComponents.first.map(String.init) ?? ""
-        let hasRegistry = firstOriginalComponent.contains(".") ||
+        let firstComponentWithoutTag = firstOriginalComponent.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
+        let hasRegistry = firstComponentWithoutTag.contains(".") ||
             (originalComponents.count > 1 && firstOriginalComponent.contains(":")) ||
-            firstOriginalComponent == "localhost"
+            firstComponentWithoutTag == "localhost"
         let nameAndTag: String
         if rawValue.contains("@") || rawValue.lastPathComponentContainsTag {
             nameAndTag = rawValue

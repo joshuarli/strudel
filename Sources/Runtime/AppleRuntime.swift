@@ -89,11 +89,45 @@ public actor AppleRuntime: Runtime {
                 specification.containerID.rawValue,
                 image: image,
                 rootfsSizeInBytes: 1_073_741_824,
+                readOnly: specification.rootfsReadOnly,
                 networking: specification.networking
             ) { config in
-                config.cpus = 1
-                config.memoryInBytes = 512 * 1_024 * 1_024
+                if let cpus = specification.resources.cpus {
+                    config.cpus = cpus
+                }
+                if let memoryInBytes = specification.resources.memoryInBytes {
+                    config.memoryInBytes = memoryInBytes
+                }
+                if let shmSizeInBytes = specification.shmSizeInBytes {
+                    config.mounts.removeAll { $0.destination == "/dev/shm" }
+                    let sizeInKiB = max(1, (shmSizeInBytes + 1023) / 1024)
+                    config.mounts.append(
+                        .any(
+                            type: "tmpfs",
+                            source: "tmpfs",
+                            destination: "/dev/shm",
+                            options: ["nosuid", "noexec", "nodev", "mode=1777", "size=\(sizeInKiB)k"]
+                        )
+                    )
+                }
                 config.process.arguments = specification.command
+                config.process.noNewPrivileges = specification.noNewPrivileges
+                config.process.capabilities = try Self.capabilities(
+                    adding: specification.capAdd,
+                    dropping: specification.capDrop
+                )
+                config.useInit = specification.initProcess
+                config.sysctl = specification.sysctls
+                if !specification.dnsServers.isEmpty ||
+                    !specification.dnsSearchDomains.isEmpty ||
+                    !specification.dnsOptions.isEmpty
+                {
+                    config.dns = DNS(
+                        nameservers: specification.dnsServers.isEmpty ? DNS.defaultNameservers : specification.dnsServers,
+                        searchDomains: specification.dnsSearchDomains,
+                        options: specification.dnsOptions
+                    )
+                }
                 if let workingDirectory = specification.workingDirectory {
                     config.process.workingDirectory = workingDirectory
                 }
@@ -118,13 +152,31 @@ public actor AppleRuntime: Runtime {
                 if let hostname = specification.hostname {
                     config.hostname = hostname
                 }
-                config.mounts.append(contentsOf: specification.mounts.map { mount in
-                    Mount.share(
-                        source: mount.source.path,
-                        destination: mount.destination,
-                        options: mount.readOnly ? ["ro"] : []
-                    )
-                })
+                for mount in specification.mounts {
+                    switch mount.kind {
+                    case .host:
+                        config.mounts.append(
+                            Mount.share(
+                                source: mount.source.path,
+                                destination: mount.destination,
+                                options: mount.readOnly ? ["ro"] : []
+                            )
+                        )
+                    case .tmpfs:
+                        var options = mount.options
+                        if mount.readOnly && !options.contains("ro") {
+                            options.append("ro")
+                        }
+                        config.mounts.append(
+                            Mount.any(
+                                type: "tmpfs",
+                                source: "tmpfs",
+                                destination: mount.destination,
+                                options: options
+                            )
+                        )
+                    }
+                }
                 if !specification.hostEntries.isEmpty {
                     var hosts = Hosts.default
                     hosts.entries.append(contentsOf: specification.hostEntries.map {
@@ -167,6 +219,50 @@ public actor AppleRuntime: Runtime {
             values.append(override)
         }
         return values
+    }
+
+    private static func capabilities(
+        adding additions: [String],
+        dropping drops: [String]
+    ) throws -> Containerization.LinuxCapabilities {
+        let normalizedAdditions: [CapabilityName?]
+        do {
+            normalizedAdditions = try additions.map { rawValue -> CapabilityName? in
+                if rawValue.uppercased() == "ALL" { return nil }
+                return try CapabilityName(rawValue: rawValue)
+            }
+        } catch {
+            throw AppleRuntimeError.invalidCapability(additions.joined(separator: ","))
+        }
+        let normalizedDrops: [CapabilityName?]
+        do {
+            normalizedDrops = try drops.map { rawValue -> CapabilityName? in
+                if rawValue.uppercased() == "ALL" { return nil }
+                return try CapabilityName(rawValue: rawValue)
+            }
+        } catch {
+            throw AppleRuntimeError.invalidCapability(drops.joined(separator: ","))
+        }
+        var capabilities = additions.contains(where: { $0.uppercased() == "ALL" })
+            ? Containerization.LinuxCapabilities.allCapabilities
+            : Containerization.LinuxCapabilities.defaultOCICapabilities
+        let added = normalizedAdditions.compactMap { $0 }
+        let dropped = normalizedDrops.compactMap { $0 }
+        for capability in added {
+            capabilities.bounding.append(capability)
+            capabilities.effective.append(capability)
+            capabilities.permitted.append(capability)
+        }
+        if drops.contains(where: { $0.uppercased() == "ALL" }) {
+            capabilities = Containerization.LinuxCapabilities()
+        } else {
+            capabilities.bounding.removeAll { dropped.contains($0) }
+            capabilities.effective.removeAll { dropped.contains($0) }
+            capabilities.inheritable.removeAll { dropped.contains($0) }
+            capabilities.permitted.removeAll { dropped.contains($0) }
+            capabilities.ambient.removeAll { dropped.contains($0) }
+        }
+        return capabilities
     }
 
     /// Pulls exactly the native ARM64 platform into the shared OCI store.
@@ -479,6 +575,7 @@ public enum AppleRuntimeError: Error, Equatable, Sendable {
     case kernelNotFound(URL)
     case emptyCommand
     case stdinUnavailable(ContainerID)
+    case invalidCapability(String)
 }
 
 /// Synchronous `Writer` callbacks originate in Containerization's I/O relay,
@@ -548,11 +645,8 @@ private final class ProcessOutputRelay: @unchecked Sendable {
         let identifier = UUID()
         return AsyncStream { continuation in
             let alreadyFinished = lock.withLock { () -> Bool in
-                if !stdout.isEmpty {
-                    continuation.yield(ProcessOutputChunk(stream: .stdout, data: stdout))
-                }
-                if !stderr.isEmpty {
-                    continuation.yield(ProcessOutputChunk(stream: .stderr, data: stderr))
+                for chunk in chunks {
+                    continuation.yield(chunk)
                 }
                 if !finished {
                     continuations[identifier] = continuation

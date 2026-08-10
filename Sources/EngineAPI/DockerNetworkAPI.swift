@@ -236,15 +236,26 @@ public struct DockerNetworkIPAMResponse: Encodable, Sendable {
 public struct DockerNetworkIPAMConfigurationResponse: Encodable, Sendable {
     public let subnet: String
     public let gateway: String
+    public let ipRange: String?
+    public let auxiliaryAddresses: [String: String]
 
-    public init(subnet: String, gateway: String) {
+    public init(
+        subnet: String,
+        gateway: String,
+        ipRange: String? = nil,
+        auxiliaryAddresses: [String: String] = [:]
+    ) {
         self.subnet = subnet
         self.gateway = gateway
+        self.ipRange = ipRange
+        self.auxiliaryAddresses = auxiliaryAddresses
     }
 
     enum CodingKeys: String, CodingKey {
         case subnet = "Subnet"
         case gateway = "Gateway"
+        case ipRange = "IPRange"
+        case auxiliaryAddresses = "AuxiliaryAddresses"
     }
 }
 

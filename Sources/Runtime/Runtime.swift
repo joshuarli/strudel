@@ -13,6 +13,17 @@ public struct RuntimeSpecification: Sendable, Equatable {
     public let user: String?
     public let hostname: String?
     public let mounts: [RuntimeMount]
+    public let resources: ContainerResourceConfiguration
+    public let rootfsReadOnly: Bool
+    public let shmSizeInBytes: UInt64?
+    public let sysctls: [String: String]
+    public let capAdd: [String]
+    public let capDrop: [String]
+    public let noNewPrivileges: Bool
+    public let initProcess: Bool
+    public let dnsServers: [String]
+    public let dnsSearchDomains: [String]
+    public let dnsOptions: [String]
 
     public init(
         containerID: ContainerID,
@@ -25,7 +36,18 @@ public struct RuntimeSpecification: Sendable, Equatable {
         workingDirectory: String? = nil,
         user: String? = nil,
         hostname: String? = nil,
-        mounts: [RuntimeMount] = []
+        mounts: [RuntimeMount] = [],
+        resources: ContainerResourceConfiguration = ContainerResourceConfiguration(),
+        rootfsReadOnly: Bool = false,
+        shmSizeInBytes: UInt64? = nil,
+        sysctls: [String: String] = [:],
+        capAdd: [String] = [],
+        capDrop: [String] = [],
+        noNewPrivileges: Bool = false,
+        initProcess: Bool = false,
+        dnsServers: [String] = [],
+        dnsSearchDomains: [String] = [],
+        dnsOptions: [String] = []
     ) {
         self.containerID = containerID
         self.image = image
@@ -38,20 +60,55 @@ public struct RuntimeSpecification: Sendable, Equatable {
         self.user = user
         self.hostname = hostname
         self.mounts = mounts
+        self.resources = resources
+        self.rootfsReadOnly = rootfsReadOnly
+        self.shmSizeInBytes = shmSizeInBytes
+        self.sysctls = sysctls
+        self.capAdd = capAdd
+        self.capDrop = capDrop
+        self.noNewPrivileges = noNewPrivileges
+        self.initProcess = initProcess
+        self.dnsServers = dnsServers
+        self.dnsSearchDomains = dnsSearchDomains
+        self.dnsOptions = dnsOptions
     }
+}
+
+public enum RuntimeMountKind: String, Sendable, Equatable {
+    case host
+    case tmpfs
 }
 
 /// A host-backed filesystem exposed at a validated guest path. Runtime owns
 /// the native mount translation; Engine owns Docker bind/named-volume parsing.
 public struct RuntimeMount: Sendable, Equatable {
+    public let kind: RuntimeMountKind
     public let source: URL
     public let destination: String
     public let readOnly: Bool
+    public let options: [String]
 
-    public init(source: URL, destination: String, readOnly: Bool = false) {
+    public init(
+        source: URL,
+        destination: String,
+        readOnly: Bool = false,
+        kind: RuntimeMountKind = .host,
+        options: [String] = []
+    ) {
+        self.kind = kind
         self.source = source.standardizedFileURL
         self.destination = destination
         self.readOnly = readOnly
+        self.options = options
+    }
+
+    public static func tmpfs(destination: String, options: [String] = []) -> Self {
+        Self(
+            source: URL(fileURLWithPath: "tmpfs"),
+            destination: destination,
+            kind: .tmpfs,
+            options: options
+        )
     }
 }
 
