@@ -99,6 +99,85 @@ public actor DockerEngine {
         return DockerImagePullProgress(status: "Pull complete", id: image.reference.rawValue)
     }
 
+    public func pull(_ request: DockerImageCreateRequest) async throws -> DockerImagePullProgress {
+        try request.validateForCurrentRuntime()
+        guard let reference = request.fromImage else {
+            throw DockerImageAPIError.missingImageReference
+        }
+        return try await pull(image: reference.rawValue, tag: request.tag?.rawValue)
+    }
+
+    public func listImages(_ request: DockerImageListRequest = DockerImageListRequest()) async throws -> [DockerImageSummary] {
+        try request.validateForCurrentRuntime()
+        return try await images.metadataList().map { metadata in
+            let id = try imageDigest(for: metadata)
+            let reference = try DockerImageReference(metadata.record.reference.rawValue)
+            return DockerImageSummary(
+                id: id,
+                repoTags: [reference],
+                created: Int64(metadata.record.createdAt.timeIntervalSince1970),
+                size: metadata.descriptorSize,
+                virtualSize: metadata.descriptorSize
+            )
+        }
+    }
+
+    public func inspectImage(_ rawReference: String) async throws -> DockerImageInspection {
+        let reference = try DockerImageReference(rawReference)
+        let metadata = try await imageMetadata(for: reference)
+        let id = try imageDigest(for: metadata)
+        let repoTag = try DockerImageReference(metadata.record.reference.rawValue)
+        let layers = try metadata.layerDigests.map(DockerImageDigest.init)
+        return DockerImageInspection(
+            id: id,
+            created: Self.format(metadata.record.createdAt),
+            architecture: metadata.record.architecture.rawValue,
+            os: "linux",
+            repoTags: [repoTag],
+            size: metadata.descriptorSize,
+            virtualSize: metadata.descriptorSize,
+            rootFS: DockerImageRootFS(layers: layers)
+        )
+    }
+
+    public func tagImage(_ rawReference: String, request: DockerImageTagRequest) async throws {
+        try request.validateForCurrentRuntime()
+        let source = try DockerImageReference(rawReference)
+        let destination = try DockerImageReference("\(request.repository.rawValue):\(request.tag.rawValue)")
+        _ = try await images.tag(
+            existing: ImageReference(source.rawValue),
+            as: ImageReference(destination.rawValue)
+        )
+    }
+
+    public func deleteImage(_ rawReference: String, force: Bool, noPrune: Bool) async throws -> DockerImageDeleteResponse {
+        let reference = try DockerImageReference(rawReference)
+        let request = DockerImageDeleteRequest(
+            reference: reference,
+            force: force,
+            noPrune: noPrune
+        )
+        try request.validateForCurrentRuntime()
+        _ = try await imageMetadata(for: reference)
+        try await images.delete(ImageReference(reference.rawValue))
+        return DockerImageDeleteResponse(deleted: reference)
+    }
+
+    private func imageMetadata(for reference: DockerImageReference) async throws -> EngineImageMetadata {
+        let imageReference = ImageReference(reference.rawValue)
+        guard let image = try await images.image(for: imageReference) else {
+            throw DockerEngineError.imageNotFound(imageReference.canonicalDockerReference())
+        }
+        return try await images.metadata(for: image.reference)
+    }
+
+    private func imageDigest(for metadata: EngineImageMetadata) throws -> DockerImageDigest {
+        guard let rawDigest = metadata.record.digest else {
+            throw DockerEngineError.imageMetadataUnavailable(metadata.record.reference)
+        }
+        return try DockerImageDigest(rawDigest)
+    }
+
     public func create(_ request: DockerContainerCreateRequest, requestedName: String?) async throws -> DockerContainerCreateResponse {
         guard request.networkMode == nil || request.networkMode?.isEmpty == true || request.networkMode == "default" || request.networkMode == "none" else {
             throw DockerEngineError.unsupportedNetworkMode(request.networkMode ?? "")
@@ -657,6 +736,7 @@ private struct NetworkConfiguration: Sendable {
 
 public enum DockerEngineError: Error, Sendable {
     case imageNotFound(ImageReference)
+    case imageMetadataUnavailable(ImageReference)
     case commandRequired(ImageReference)
     case invalidRequest
     case unsupportedNetworkDriver(String)
@@ -755,11 +835,79 @@ public enum DockerEngineRoutes {
         }
         await router.register(method: .post, path: "/images/create") { request in
             do {
-                guard let image = request.queryValue(named: "fromImage") else {
-                    return .json(status: 400, value: DockerError("missing fromImage query parameter"))
-                }
-                let progress = try await engine.pull(image: image, tag: request.queryValue(named: "tag"))
+                let create = try request.imageCreateRequest()
+                let progress = try await engine.pull(create)
                 return .json(value: progress)
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .get, path: "/images/json") { request in
+            do {
+                return .json(value: try await engine.listImages(request.imageListRequest()))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .get, path: "/images/{name...}/json") { request in
+            do {
+                return .json(value: try await engine.inspectImage(request.pathParameters["name"]!))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .post, path: "/images/{name...}/tag") { request in
+            do {
+                let source = try DockerImageReference(request.pathParameters["name"]!)
+                let repository = try DockerImageRepository(request.queryValue(named: "repo") ?? "")
+                let tag = try DockerImageTag(request.queryValue(named: "tag") ?? "latest")
+                try await engine.tagImage(
+                    source.rawValue,
+                    request: DockerImageTagRequest(
+                        source: source,
+                        repository: repository,
+                        tag: tag,
+                        force: request.boolQueryValue(named: "force")
+                    )
+                )
+                return HTTPResponse(statusCode: 201)
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .delete, path: "/images/{name...}") { request in
+            do {
+                let response = try await engine.deleteImage(
+                    request.pathParameters["name"]!,
+                    force: request.boolQueryValue(named: "force"),
+                    noPrune: request.boolQueryValue(named: "noprune")
+                )
+                return .json(value: [response])
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .post, path: "/images/get") { request in
+            do {
+                let references = try request.queryValue(named: "names").map { raw in
+                    try raw.split(separator: ",").map { try DockerImageReference(String($0)) }
+                } ?? []
+                let archive = try request.queryValue(named: "mediaType").map(DockerImageMediaType.init)
+                    .map(DockerImageArchiveFormat.init(mediaType:)) ?? .dockerSaveTar
+                try DockerImageGetRequest(references: references, archiveFormat: archive).validateForCurrentRuntime()
+                return .json(value: DockerError("image export is not available"))
+            } catch {
+                return dockerResponse(for: error)
+            }
+        }
+        await router.register(method: .post, path: "/images/load") { request in
+            do {
+                guard let rawMediaType = request.headers["content-type"] else {
+                    throw DockerImageAPIError.invalidArchiveContentType
+                }
+                let archive = DockerImageArchiveFormat(mediaType: try DockerImageMediaType(rawMediaType.split(separator: ";", maxSplits: 1).first.map(String.init) ?? rawMediaType))
+                try DockerImageLoadRequest(archiveFormat: archive).validateForCurrentRuntime()
+                return .json(value: DockerError("image import is not available"))
             } catch {
                 return dockerResponse(for: error)
             }
@@ -878,12 +1026,67 @@ private extension HTTPRequest {
         }
         return RuntimeTerminalSize(columns: columns, rows: rows)
     }
+
+    func imageCreateRequest() throws -> DockerImageCreateRequest {
+        let fromImage = try queryValue(named: "fromImage").map(DockerImageReference.init)
+        let tag = try queryValue(named: "tag").map(DockerImageTag.init)
+        let platform = try queryValue(named: "platform").map(DockerImagePlatform.init)
+        let source: DockerImageCreateSource
+        switch queryValue(named: "fromSrc") {
+        case nil, "":
+            source = .registry
+        case "-":
+            source = .clientArchive
+        case let rawValue?:
+            guard let url = URL(string: rawValue),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else {
+                throw DockerImageAPIError.invalidCreateSource(rawValue)
+            }
+            source = .remoteURL(url)
+        }
+
+        let registryAuth: DockerRegistryAuth? = if let rawAuth = headers["x-registry-auth"] {
+            try DockerRegistryAuth(rawAuth)
+        } else {
+            nil
+        }
+        return DockerImageCreateRequest(
+            fromImage: fromImage,
+            tag: tag,
+            platform: platform,
+            source: source,
+            registryAuth: registryAuth
+        )
+    }
+
+    func imageListRequest() throws -> DockerImageListRequest {
+        let filters: DockerImageListFilters
+        if let rawFilters = queryValue(named: "filters"), !rawFilters.isEmpty {
+            guard let data = rawFilters.data(using: .utf8) else {
+                throw DockerEngineError.invalidRequest
+            }
+            filters = try JSONDecoder().decode(DockerImageListFilters.self, from: data)
+        } else {
+            filters = DockerImageListFilters()
+        }
+        return DockerImageListRequest(
+            all: boolQueryValue(named: "all"),
+            filters: filters,
+            sharedSize: boolQueryValue(named: "shared-size"),
+            digests: boolQueryValue(named: "digests")
+        )
+    }
 }
 
 private func dockerResponse(for error: Error) -> HTTPResponse {
     switch error {
+    case let error as DockerImageAPIError:
+        .json(status: 400, value: DockerError(error.message))
     case DockerEngineError.imageNotFound(let image):
         .json(status: 404, value: DockerError("No such image: \(image.rawValue)"))
+    case DockerEngineError.imageMetadataUnavailable(let image):
+        .json(status: 500, value: DockerError("image metadata is unavailable for \(image.rawValue)"))
     case DockerEngineError.commandRequired(let image):
         .json(status: 400, value: DockerError("No command specified for image \(image.rawValue)"))
     case EngineContainerManagerError.notFound:

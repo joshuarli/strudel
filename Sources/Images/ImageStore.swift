@@ -47,4 +47,48 @@ public actor EngineImageStore {
     public func delete(_ reference: ImageReference) async throws {
         try await nativeStore.delete(reference: reference.canonicalDockerReference().rawValue, performCleanup: true)
     }
+
+    public func tag(existing: ImageReference, as newReference: ImageReference) async throws -> ImageRecord {
+        let image = try await nativeStore.tag(
+            existing: existing.canonicalDockerReference().rawValue,
+            new: newReference.canonicalDockerReference().rawValue
+        )
+        return ImageRecord(reference: ImageReference(image.reference), digest: image.digest, architecture: .arm64)
+    }
+
+    public func metadata(for reference: ImageReference) async throws -> EngineImageMetadata {
+        let image = try await nativeStore.get(reference: reference.canonicalDockerReference().rawValue)
+        let manifest = try? await image.manifest(for: .current)
+        return EngineImageMetadata(
+            record: ImageRecord(reference: ImageReference(image.reference), digest: image.digest, architecture: .arm64),
+            mediaType: image.mediaType,
+            descriptorSize: image.descriptor.size,
+            layerDigests: manifest?.layers.map(\.digest) ?? []
+        )
+    }
+
+    public func metadataList() async throws -> [EngineImageMetadata] {
+        try await nativeStore.list().map { image in
+            EngineImageMetadata(
+                record: ImageRecord(reference: ImageReference(image.reference), digest: image.digest, architecture: .arm64),
+                mediaType: image.mediaType,
+                descriptorSize: image.descriptor.size,
+                layerDigests: []
+            )
+        }
+    }
+}
+
+public struct EngineImageMetadata: Sendable, Equatable {
+    public let record: ImageRecord
+    public let mediaType: String
+    public let descriptorSize: Int64
+    public let layerDigests: [String]
+
+    public init(record: ImageRecord, mediaType: String, descriptorSize: Int64, layerDigests: [String]) {
+        self.record = record
+        self.mediaType = mediaType
+        self.descriptorSize = descriptorSize
+        self.layerDigests = layerDigests
+    }
 }

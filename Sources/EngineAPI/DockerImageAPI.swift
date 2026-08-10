@@ -622,8 +622,9 @@ public struct DockerImageTagRequest: Codable, Equatable, Sendable {
     }
 
     public func validateForCurrentRuntime() throws {
-        if force { throw DockerImageAPIError.unsupportedOperation(.tag, .imageStoreTagAdapterMissing) }
-        throw DockerImageAPIError.unsupportedOperation(.tag, .imageStoreTagAdapterMissing)
+        // Containerization.ImageStore performs an atomic reference update for
+        // this operation. Docker's `force` flag therefore does not require a
+        // separate overwrite path at this boundary.
     }
 
     private enum CodingKeys: String, CodingKey {

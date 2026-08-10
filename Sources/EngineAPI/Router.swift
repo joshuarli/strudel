@@ -300,6 +300,7 @@ public actor Router {
         enum Segment: Sendable, Equatable {
             case literal(String)
             case parameter(String)
+            case wildcardParameter(String)
         }
 
         let rawValue: String
@@ -309,31 +310,50 @@ public actor Router {
             self.rawValue = rawValue
             self.segments = rawValue.split(separator: "/", omittingEmptySubsequences: true).map { segment in
                 if segment.first == "{", segment.last == "}", segment.count > 2 {
-                    .parameter(String(segment.dropFirst().dropLast()))
+                    let name = String(segment.dropFirst().dropLast())
+                    if name.hasSuffix("...") {
+                        return Segment.wildcardParameter(String(name.dropLast(3)))
+                    } else {
+                        return Segment.parameter(name)
+                    }
                 } else {
-                    .literal(String(segment))
+                    return Segment.literal(String(segment))
                 }
             }
         }
 
         func bind(_ path: String) -> [String: String]? {
             let pathSegments = path.split(separator: "/", omittingEmptySubsequences: true)
-            guard pathSegments.count == segments.count else {
-                return nil
-            }
-
-            var parameters: [String: String] = [:]
-            for (pattern, value) in zip(segments, pathSegments) {
-                switch pattern {
-                case .literal(let literal) where literal == value:
-                    continue
-                case .literal:
-                    return nil
+            func match(_ patternIndex: Int, _ valueIndex: Int, _ parameters: [String: String]) -> [String: String]? {
+                if patternIndex == segments.count {
+                    return valueIndex == pathSegments.count ? parameters : nil
+                }
+                switch segments[patternIndex] {
+                case .literal(let literal):
+                    guard valueIndex < pathSegments.count, literal == pathSegments[valueIndex] else { return nil }
+                    return match(patternIndex + 1, valueIndex + 1, parameters)
                 case .parameter(let name):
-                    parameters[name] = String(value).removingPercentEncoding ?? String(value)
+                    guard valueIndex < pathSegments.count else { return nil }
+                    var next = parameters
+                    let value = String(pathSegments[valueIndex])
+                    next[name] = value.removingPercentEncoding ?? value
+                    return match(patternIndex + 1, valueIndex + 1, next)
+                case .wildcardParameter(let name):
+                    let remainingPattern = segments.count - patternIndex - 1
+                    guard pathSegments.count - valueIndex >= remainingPattern else { return nil }
+                    let maxEnd = pathSegments.count - remainingPattern
+                    for end in stride(from: maxEnd, through: valueIndex, by: -1) {
+                        var next = parameters
+                        let value = pathSegments[valueIndex..<end].map(String.init).joined(separator: "/")
+                        next[name] = value.removingPercentEncoding ?? value
+                        if let result = match(patternIndex + 1, end, next) {
+                            return result
+                        }
+                    }
+                    return nil
                 }
             }
-            return parameters
+            return match(0, 0, [:])
         }
     }
 }
