@@ -27,18 +27,29 @@ public struct HTTPRequest: Sendable, Equatable {
     public let path: String
     public let headers: [String: String]
     public let body: Data
+    /// A large request body may be spooled by `HTTPServer` instead of being
+    /// copied into memory. The file is owned by the request handler's
+    /// lifetime and is removed by the server after routing completes.
+    public let bodyFile: URL?
     /// Bytes read from the socket after this request's declared body. These
     /// belong to a hijacked stream, not the HTTP request itself.
     public let trailingData: Data
     public let queryItems: [HTTPQueryItem]
     public let pathParameters: [String: String]
 
-    public init(method: HTTPMethod, path: String, headers: [String: String] = [:], body: Data = Data()) {
+    public init(
+        method: HTTPMethod,
+        path: String,
+        headers: [String: String] = [:],
+        body: Data = Data(),
+        bodyFile: URL? = nil
+    ) {
         let target = Self.parseTarget(path)
         self.method = method
         self.path = target.path
         self.headers = headers
         self.body = body
+        self.bodyFile = bodyFile
         self.trailingData = Data()
         self.queryItems = target.queryItems
         self.pathParameters = [:]
@@ -83,6 +94,7 @@ public struct HTTPRequest: Sendable, Equatable {
             path: target.path,
             headers: headers,
             body: Data(body),
+            bodyFile: nil,
             queryItems: target.queryItems,
             pathParameters: [:],
             trailingData: Data(trailingData)
@@ -94,6 +106,7 @@ public struct HTTPRequest: Sendable, Equatable {
         path: String,
         headers: [String: String],
         body: Data,
+        bodyFile: URL? = nil,
         queryItems: [HTTPQueryItem],
         pathParameters: [String: String],
         trailingData: Data = Data()
@@ -102,6 +115,7 @@ public struct HTTPRequest: Sendable, Equatable {
         self.path = path
         self.headers = headers
         self.body = body
+        self.bodyFile = bodyFile
         self.trailingData = trailingData
         self.queryItems = queryItems
         self.pathParameters = pathParameters
@@ -113,8 +127,35 @@ public struct HTTPRequest: Sendable, Equatable {
             path: path,
             headers: headers,
             body: body,
+            bodyFile: bodyFile,
             queryItems: queryItems,
             pathParameters: pathParameters,
+            trailingData: trailingData
+        )
+    }
+
+    /// Internal construction used after `HTTPServer` has parsed a request
+    /// header and spooled its declared body to disk.
+    init(headerData: Data, bodyFile: URL, trailingData: Data = Data()) throws {
+        try self.init(headerData: headerData, body: Data(), bodyFile: bodyFile, trailingData: trailingData)
+    }
+
+    /// Internal construction used by the HTTP parser for decoded transfer
+    /// encodings whose body is still below the in-memory threshold.
+    init(headerData: Data, body: Data, trailingData: Data = Data()) throws {
+        try self.init(headerData: headerData, body: body, bodyFile: nil, trailingData: trailingData)
+    }
+
+    private init(headerData: Data, body: Data, bodyFile: URL?, trailingData: Data) throws {
+        let header = try HTTPRequest(rawData: headerData)
+        self.init(
+            method: header.method,
+            path: header.path,
+            headers: header.headers,
+            body: body,
+            bodyFile: bodyFile,
+            queryItems: header.queryItems,
+            pathParameters: [:],
             trailingData: trailingData
         )
     }
@@ -199,6 +240,7 @@ public enum HTTPParseError: Error, Equatable, Sendable {
     case invalidEncoding
     case malformed
     case invalidContentLength
+    case invalidChunkedBody
     case incompleteBody
     case requestTooLarge
 }

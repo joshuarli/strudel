@@ -1,6 +1,8 @@
 import Containerization
+import ContainerizationArchive
 import ContainerizationError
 import EngineModel
+import Foundation
 
 /// Docker-facing image operations backed by Containerization's durable OCI
 /// content store. This is intentionally a thin translation, not a second image
@@ -89,6 +91,50 @@ public actor EngineImageStore {
             user: config?.user
         )
     }
+
+    /// Imports BuildKit's file-backed OCI tar output into the same native
+    /// content store used by pulls and runtime preparation. Extraction is
+    /// delegated to ContainerizationArchive, which rejects traversal and
+    /// symlink escapes before ImageStore sees the OCI layout.
+    public func importOCIArchive(
+        at archive: URL,
+        as reference: ImageReference
+    ) async throws -> ImageRecord {
+        guard archive.isFileURL, archive.host == nil, archive.path.hasPrefix("/") else {
+            throw EngineImageStoreError.invalidArchiveURL
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strudel-oci-import-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let reader = try ArchiveReader(file: archive)
+        let rejected = try reader.extractContents(to: root)
+        guard rejected.isEmpty else {
+            throw EngineImageStoreError.archiveContainsRejectedPaths(rejected)
+        }
+        let loaded = try await nativeStore.load(from: root)
+        guard let first = loaded.first else {
+            throw EngineImageStoreError.archiveContainsNoImage
+        }
+
+        let target = reference.canonicalDockerReference()
+        if first.reference != target.rawValue {
+            _ = try await nativeStore.tag(existing: first.reference, new: target.rawValue)
+        }
+        let image = try await nativeStore.get(reference: target.rawValue)
+        return ImageRecord(
+            reference: ImageReference(image.reference),
+            digest: image.digest,
+            architecture: .arm64
+        )
+    }
+}
+
+public enum EngineImageStoreError: Error, Equatable, Sendable {
+    case invalidArchiveURL
+    case archiveContainsRejectedPaths([String])
+    case archiveContainsNoImage
 }
 
 public struct EngineImageMetadata: Sendable, Equatable {

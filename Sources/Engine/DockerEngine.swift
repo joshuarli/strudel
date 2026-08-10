@@ -1,3 +1,5 @@
+import Build
+import ContainerizationArchive
 import EngineAPI
 import EngineModel
 import Foundation
@@ -15,6 +17,7 @@ public actor DockerEngine {
     private let containers: EngineContainerManager
     private let networks: NetworkManager
     private let volumes: VolumeManager
+    private let buildKit: BuildKitManager?
     private let stateStore: StateStore?
     private let portForwarder: PortForwarder
     private let events: EngineEventBus
@@ -30,6 +33,7 @@ public actor DockerEngine {
         runtime: any Runtime,
         networks: NetworkManager = NetworkManager(),
         volumes: VolumeManager = VolumeManager(),
+        buildKit: BuildKitManager? = nil,
         stateStore: StateStore? = nil,
         portForwarder: PortForwarder = PortForwarder(),
         events: EngineEventBus = EngineEventBus()
@@ -38,6 +42,7 @@ public actor DockerEngine {
         self.containers = EngineContainerManager(runtime: runtime)
         self.networks = networks
         self.volumes = volumes
+        self.buildKit = buildKit
         self.stateStore = stateStore
         self.portForwarder = portForwarder
         self.events = events
@@ -174,6 +179,49 @@ public actor DockerEngine {
             throw DockerImageAPIError.missingImageReference
         }
         return try await pull(image: reference.rawValue, tag: request.tag?.rawValue)
+    }
+
+    public func build(_ request: DockerBuildRequest, archive: URL) async throws -> DockerBuildProgress {
+        try request.validateForCurrentRuntime()
+        guard let buildKit else {
+            throw DockerEngineError.buildKitUnavailable
+        }
+        guard archive.isFileURL, archive.host == nil, archive.path.hasPrefix("/") else {
+            throw DockerBuildAPIError.contextArchiveRequiresBuildKit
+        }
+
+        let context = FileManager.default.temporaryDirectory
+            .appendingPathComponent("strudel-build-context-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: context, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: context) }
+
+        let reader = try ArchiveReader(file: archive)
+        let rejected = try reader.extractContents(to: context)
+        guard rejected.isEmpty else {
+            throw DockerEngineError.invalidBuildContext(rejected)
+        }
+
+        try await buildKit.startIfNeeded()
+        let result = try await buildKit.build(
+            try BuildKitBuildRequest(
+                contextDirectory: context,
+                image: request.tag,
+                dockerfile: request.dockerfile,
+                buildArguments: request.buildArguments,
+                target: request.target,
+                noCache: request.noCache
+            )
+        )
+        do {
+            let image = try await images.importOCIArchive(at: result.ociArchive, as: request.tag)
+            try? await buildKit.discard(result)
+            return DockerBuildProgress(
+                stream: "Successfully built " + (image.digest ?? image.reference.rawValue) + "\n"
+            )
+        } catch {
+            try? await buildKit.discard(result)
+            throw error
+        }
     }
 
     public func listImages(_ request: DockerImageListRequest = DockerImageListRequest()) async throws -> [DockerImageSummary] {
@@ -1115,6 +1163,8 @@ public enum DockerEngineError: Error, Sendable {
     case imageNotFound(ImageReference)
     case imageMetadataUnavailable(ImageReference)
     case commandRequired(ImageReference)
+    case buildKitUnavailable
+    case invalidBuildContext([String])
     case invalidRequest
     case unsupportedNetworkDriver(String)
     case unsupportedNetworkIPAMDriver(String)
@@ -1245,15 +1295,37 @@ public enum DockerEngineRoutes {
         }
         await router.register(method: .post, path: "/build") { request in
             do {
-                guard request.body.isEmpty == false else {
+                guard request.bodyFile != nil || !request.body.isEmpty else {
                     throw DockerBuildAPIError.contextArchiveRequiresBuildKit
                 }
                 let rawTag = request.queryValue(named: "t")
                 guard let rawTag, !rawTag.isEmpty else {
                     throw DockerBuildAPIError.missingTag
                 }
-                _ = DockerBuildRequest(tag: ImageReference(rawTag))
-                throw DockerBuildAPIError.contextArchiveRequiresBuildKit
+                guard let tag = try? DockerImageReference(rawTag) else {
+                    throw DockerBuildAPIError.invalidTag(rawTag)
+                }
+                let archive: URL
+                var temporaryArchive: URL?
+                if let bodyFile = request.bodyFile {
+                    archive = bodyFile
+                } else {
+                    archive = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("strudel-build-archive-" + UUID().uuidString + ".tar")
+                    try request.body.write(to: archive, options: .atomic)
+                    temporaryArchive = archive
+                }
+                defer {
+                    if let temporaryArchive {
+                        try? FileManager.default.removeItem(at: temporaryArchive)
+                    }
+                }
+                return .json(
+                    value: try await engine.build(
+                        try request.buildRequest(tag: ImageReference(tag.rawValue)),
+                        archive: archive
+                    )
+                )
             } catch {
                 return dockerResponse(for: error)
             }
@@ -1455,6 +1527,38 @@ public enum DockerEngineRoutes {
 }
 
 private extension HTTPRequest {
+    func buildRequest(tag: ImageReference) throws -> DockerBuildRequest {
+        let dockerfile: BuildKitDockerfilePath
+        do {
+            dockerfile = try BuildKitDockerfilePath(queryValue(named: "dockerfile") ?? "Dockerfile")
+        } catch {
+            throw DockerBuildAPIError.invalidDockerfile(queryValue(named: "dockerfile") ?? "")
+        }
+
+        var buildArguments: [String: String] = [:]
+        if let rawBuildArguments = queryValue(named: "buildargs"), !rawBuildArguments.isEmpty {
+            guard let data = rawBuildArguments.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String: String?].self, from: data) else {
+                throw DockerBuildAPIError.invalidBuildArguments
+            }
+            for (name, value) in decoded {
+                if let value {
+                    buildArguments[name] = value
+                }
+            }
+        }
+
+        let request = DockerBuildRequest(
+            tag: tag,
+            dockerfile: dockerfile,
+            buildArguments: buildArguments,
+            target: queryValue(named: "target").flatMap { $0.isEmpty ? nil : $0 },
+            noCache: boolQueryValue(named: "nocache")
+        )
+        try request.validateForCurrentRuntime()
+        return request
+    }
+
     func queryValue(named name: String) -> String? {
         queryItems.first(where: { $0.name == name })?.value
     }
@@ -1531,6 +1635,28 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: status, value: DockerError(error.message))
     case let error as DockerImageAPIError:
         return .json(status: 400, value: DockerError(error.message))
+    case DockerEngineError.buildKitUnavailable:
+        return .json(status: 501, value: DockerError("Dockerfile builds require a running BuildKit backend"))
+    case DockerEngineError.invalidBuildContext(let paths):
+        return .json(
+            status: 400,
+            value: DockerError("build context contains rejected paths: " + paths.joined(separator: ", "))
+        )
+    case let error as BuildKitError:
+        switch error {
+        case .buildUnavailable:
+            return .json(status: 501, value: DockerError("Dockerfile builds require a running BuildKit backend"))
+        case .runtimeUnavailable:
+            return .json(status: 503, value: DockerError("BuildKit guest runtime is unavailable"))
+        case .transportUnavailable:
+            return .json(status: 503, value: DockerError("BuildKit transport is unavailable"))
+        default:
+            return .json(status: 500, value: DockerError("BuildKit build failed"))
+        }
+    case EngineImageStoreError.invalidArchiveURL, EngineImageStoreError.archiveContainsNoImage:
+        return .json(status: 500, value: DockerError("BuildKit produced an invalid OCI image archive"))
+    case EngineImageStoreError.archiveContainsRejectedPaths:
+        return .json(status: 400, value: DockerError("BuildKit produced an unsafe OCI image archive"))
     case DockerEngineError.imageNotFound(let image):
         return .json(status: 404, value: DockerError("No such image: \(image.rawValue)"))
     case DockerEngineError.imageMetadataUnavailable(let image):
