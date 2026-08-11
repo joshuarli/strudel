@@ -1,15 +1,15 @@
-# Strudel benchmark baseline
+# Strudel legacy pre-cutover benchmark baseline
 
-This is the checked-in reference run for the live Docker-compatible path. It
-gives performance changes a concrete comparison point; it is not a service
-level objective.
+This is the checked-in reference run from before the native smolvm cutover. It
+is retained only as a historical comparison point; it is not a current runtime
+baseline or a service-level objective.
 
 ## Environment
 
 - Date: 2026-08-10
 - Host: Apple Silicon ARM64 macOS 26.5.2
 - Swift: 6.3.3
-- Containerization: 0.40.2
+- Legacy runtime: Apple Containerization 0.40.2
 - Docker CLI: 29.4.0
 - Docker Compose: v5.1.2
 - Kernel: Linux ARM64 `vmlinux-arm64`
@@ -75,8 +75,8 @@ warm benchmark artifact.
 ## Interpretation
 
 These numbers provide a useful starting point for profiling, but they combine
-several layers: Docker CLI startup, Unix-socket HTTP, Engine state work,
-Containerization guest lifecycle, BuildKit RPC, image-store access, and (for
+several layers: Docker CLI startup, Unix-socket HTTP, Engine state work, the
+legacy guest lifecycle, BuildKit RPC, image-store access, and (for
 pulls/builds) registry or cache state. Compare like-for-like runs on the same
 host and state policy. Use `make profile` with Time Profiler for CPU paths and
 `PROFILE_TEMPLATE=Allocations make profile` for allocation churn; the daemon's

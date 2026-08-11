@@ -10,8 +10,8 @@ public struct ImageReference: Hashable, Codable, Sendable, CustomStringConvertib
     public var description: String { rawValue }
 
     /// Converts Docker's familiar shorthand (`alpine`, `redis:7`) to the OCI
-    /// reference Containerization's registry client consumes. References with
-    /// an explicit registry are preserved; a missing tag means `latest`.
+    /// reference consumed by smolvm. References with an explicit registry are
+    /// preserved; a missing tag means `latest`.
     public func canonicalDockerReference() -> ImageReference {
         let originalComponents = rawValue.split(separator: "/", omittingEmptySubsequences: false)
         let firstOriginalComponent = originalComponents.first.map(String.init) ?? ""
@@ -57,7 +57,7 @@ public struct ImageRecord: Codable, Equatable, Sendable {
         reference: ImageReference,
         digest: String? = nil,
         architecture: ImageArchitecture = .arm64,
-        createdAt: Date = .now
+        createdAt: Date = Date()
     ) {
         self.reference = reference
         self.digest = digest

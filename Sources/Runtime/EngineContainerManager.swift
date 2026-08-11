@@ -31,6 +31,8 @@ public actor EngineContainerManager {
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         networking: Bool = true,
+        publishedPorts: [PublishedPort] = [],
+        nativeImage: ImageReference? = nil,
         hostEntries: [RuntimeHostEntry] = [],
         environment: [String]? = nil,
         workingDirectory: String? = nil,
@@ -69,6 +71,8 @@ public actor EngineContainerManager {
         }
         let runtimeConfiguration = ContainerRuntimeConfiguration(
             networking: networking,
+            publishedPorts: publishedPorts,
+            nativeImage: nativeImage,
             environment: environment,
             workingDirectory: workingDirectory,
             user: user,
@@ -103,6 +107,8 @@ public actor EngineContainerManager {
             command: command,
             io: io,
             networking: networking,
+            publishedPorts: runtimeConfiguration.publishedPorts,
+            nativeImage: runtimeConfiguration.nativeImage,
             hostEntries: hostEntries,
             environment: runtimeConfiguration.environment,
             workingDirectory: runtimeConfiguration.workingDirectory,
@@ -150,6 +156,8 @@ public actor EngineContainerManager {
             command: record.command,
             io: record.io,
             networking: record.runtimeConfiguration.networking,
+            publishedPorts: record.runtimeConfiguration.publishedPorts,
+            nativeImage: record.runtimeConfiguration.nativeImage,
             environment: record.runtimeConfiguration.environment,
             workingDirectory: record.runtimeConfiguration.workingDirectory,
             user: record.runtimeConfiguration.user,
@@ -182,6 +190,10 @@ public actor EngineContainerManager {
 
     public func networkEndpoint(for selector: ContainerSelector) async throws -> RuntimeNetworkEndpoint? {
         try await runtime.networkEndpoint(for: resolve(selector))
+    }
+
+    public func publishesPortsNatively() async -> Bool {
+        await runtime.publishesPortsNatively()
     }
 
     private static func runtimeMount(from mount: ContainerMount) -> RuntimeMount {
@@ -278,9 +290,9 @@ public actor EngineContainerManager {
         if record.state == .running {
             try await runtime.stop(id)
         }
-        // Containerization stops a running VM by killing its workload. Its
-        // public stop API does not vend that workload's status, so use Docker's
-        // conventional forced-termination status until M3's signal path owns it.
+        // smolvm stops a running VM by terminating its workload. Its stop
+        // command does not vend that workload's status, so use Docker's
+        // conventional forced-termination status until the signal path owns it.
         try record.markExited(code: 137)
         records[id] = record
         restartAttempts.removeValue(forKey: id)
@@ -359,7 +371,7 @@ public actor EngineContainerManager {
 
     /// Waits for the initial process output without changing lifecycle state.
     /// Attach handlers call this after upgrading their connection; the exit
-    /// observer resumes every attached client when Containerization drains I/O.
+    /// observer resumes every attached client when smolvm drains I/O.
     public func output(for selector: ContainerSelector) async throws -> ProcessOutput {
         let id = try resolve(selector)
         if let output = completedOutput[id] {
@@ -533,39 +545,38 @@ public actor EngineContainerManager {
         exitObservers.removeValue(forKey: id)
         restartTasks.removeValue(forKey: id)?.cancel()
         completedOutput[id] = output
+        if var record = records[id], record.state == .running {
+            try? record.markExited(code: output.exitCode)
+            let attempt = (restartAttempts[id] ?? 0) + 1
+            let shouldRestart = record.runtimeConfiguration.restartPolicy.shouldRestart(
+                exitCode: output.exitCode,
+                attempt: attempt
+            )
+            if shouldRestart {
+                try? record.markRestarting()
+                restartAttempts[id] = attempt
+            } else {
+                restartAttempts.removeValue(forKey: id)
+            }
+            records[id] = record
+            if shouldRestart {
+                let runtime = runtime
+                restartTasks[id] = Task { [weak self] in
+                    do {
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        guard !Task.isCancelled else { return }
+                        await self?.restartAfterExit(id, runtime: runtime)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        return
+                    }
+                }
+            }
+        }
         let waiters = outputWaiters.removeValue(forKey: id) ?? []
         for waiter in waiters {
             waiter.resume(returning: output)
-        }
-        guard var record = records[id], record.state == .running else {
-            return
-        }
-        try? record.markExited(code: output.exitCode)
-        let attempt = (restartAttempts[id] ?? 0) + 1
-        let shouldRestart = record.runtimeConfiguration.restartPolicy.shouldRestart(
-            exitCode: output.exitCode,
-            attempt: attempt
-        )
-        if shouldRestart {
-            try? record.markRestarting()
-            restartAttempts[id] = attempt
-        } else {
-            restartAttempts.removeValue(forKey: id)
-        }
-        records[id] = record
-        guard shouldRestart else { return }
-
-        let runtime = runtime
-        restartTasks[id] = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(100))
-                guard !Task.isCancelled else { return }
-                await self?.restartAfterExit(id, runtime: runtime)
-            } catch is CancellationError {
-                return
-            } catch {
-                return
-            }
         }
     }
 

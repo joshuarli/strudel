@@ -15,7 +15,7 @@ public struct VolumeRecord: Codable, Equatable, Sendable {
     public let mountPath: String
     public let createdAt: Date
 
-    public init(name: VolumeName, mountPath: String, createdAt: Date = .now) {
+    public init(name: VolumeName, mountPath: String, createdAt: Date = Date()) {
         self.name = name
         self.mountPath = mountPath
         self.createdAt = createdAt

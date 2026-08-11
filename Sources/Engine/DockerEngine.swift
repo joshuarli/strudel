@@ -1,5 +1,4 @@
 import Build
-import ContainerizationArchive
 import EngineAPI
 import EngineModel
 import Foundation
@@ -26,6 +25,7 @@ public actor DockerEngine {
     private var healthChecks: [ContainerID: DockerHealthcheck] = [:]
     private var healthStates: [ContainerID: ContainerHealthState] = [:]
     private var healthTasks: [ContainerID: Task<Void, Never>] = [:]
+    private var exitEventTasks: [ContainerID: Task<Void, Never>] = [:]
     private var previousStatistics: [ContainerID: RuntimeStatistics] = [:]
 
     public init(
@@ -198,8 +198,7 @@ public actor DockerEngine {
         try FileManager.default.createDirectory(at: context, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: context) }
 
-        let reader = try ArchiveReader(file: archive)
-        let rejected = try reader.extractContents(to: context)
+        let rejected = try BuildContextArchive.extract(archive, to: context)
         guard rejected.isEmpty else {
             throw DockerEngineError.invalidBuildContext(rejected)
         }
@@ -218,7 +217,15 @@ public actor DockerEngine {
             )
         )
         do {
-            let image = try await images.importOCIArchive(at: result.ociArchive, as: request.tag)
+            let loaded = try await images.importDockerArchive(at: result.imageArchive)
+            let image: ImageRecord
+            if let matching = loaded.first(where: { $0.reference == request.tag.canonicalDockerReference() }) {
+                image = matching
+            } else if let first = loaded.first {
+                image = try await images.tag(existing: first.reference, as: request.tag)
+            } else {
+                throw EngineImageStoreError.archiveContainsNoImage
+            }
             try? await buildKit.discard(result)
             return DockerBuildProgress(
                 stream: "Successfully built " + (image.digest ?? image.reference.rawValue) + "\n"
@@ -365,6 +372,7 @@ public actor DockerEngine {
         guard try await images.image(for: image) != nil else {
             throw DockerEngineError.imageNotFound(image)
         }
+        let nativeImage = try await images.runtimeReference(for: image)
         let imageConfiguration = try await images.configuration(for: image)
         let command = (request.entrypoint ?? imageConfiguration.entrypoint) +
             (request.command ?? imageConfiguration.command)
@@ -429,6 +437,8 @@ public actor DockerEngine {
                 command: command,
                 io: ContainerIOConfiguration(terminal: request.tty, openStdin: request.openStdin),
                 networking: network != nil,
+                publishedPorts: request.publishedPorts,
+                nativeImage: nativeImage,
                 hostEntries: hostEntries,
                 environment: request.environment,
                 workingDirectory: request.workingDirectory,
@@ -437,7 +447,7 @@ public actor DockerEngine {
                 mounts: mounts,
                 resources: resources,
                 rootfsReadOnly: request.hostConfiguration.readOnlyRootfs,
-                shmSizeInBytes: request.hostConfiguration.shmSizeBytes.flatMap { $0 > 0 ? UInt64($0) : nil },
+                shmSizeInBytes: request.hostConfiguration.customSharedMemorySizeInBytes,
                 sysctls: request.hostConfiguration.sysctls,
                 capAdd: request.hostConfiguration.capAdd,
                 capDrop: request.hostConfiguration.capDrop,
@@ -462,7 +472,7 @@ public actor DockerEngine {
             if let network { try? await networks.detach(containerID: id, from: network.id) }
             throw error
         }
-        await events.publish(EngineEvent(action: .create, containerID: id))
+        await events.publish(event(action: .create, record: record))
         try? await stateStore?.save(record)
         if let healthcheck = request.healthcheck, !healthcheck.isDisabled {
             healthChecks[id] = healthcheck
@@ -482,22 +492,25 @@ public actor DockerEngine {
         }
         beginHealthcheck(for: record.id)
         try? await stateStore?.save(record)
-        await events.publish(EngineEvent(action: .start, containerID: record.id))
+        await events.publish(event(action: .start, record: record))
+        observeContainerExit(for: record.id)
     }
 
     public func stop(_ identifier: String) async throws {
         let selector = try await selector(for: identifier)
         let record = try await containers.stop(selector)
+        exitEventTasks.removeValue(forKey: record.id)?.cancel()
         await deactivatePublishedPorts(for: record.id)
         healthTasks.removeValue(forKey: record.id)?.cancel()
         healthStates[record.id] = ContainerHealthState(status: "none")
         try? await stateStore?.save(record)
-        await events.publish(EngineEvent(action: .stop, containerID: record.id))
+        await events.publish(event(action: .stop, record: record))
     }
 
     public func restart(_ identifier: String) async throws {
         let selector = try await selector(for: identifier)
         let existing = try await containers.inspect(selector)
+        exitEventTasks.removeValue(forKey: existing.id)?.cancel()
         await deactivatePublishedPorts(for: existing.id)
         healthTasks.removeValue(forKey: existing.id)?.cancel()
         let record = try await containers.restart(selector)
@@ -509,8 +522,9 @@ public actor DockerEngine {
         }
         beginHealthcheck(for: record.id)
         try? await stateStore?.save(record)
-        await events.publish(EngineEvent(action: .stop, containerID: record.id))
-        await events.publish(EngineEvent(action: .start, containerID: record.id))
+        await events.publish(event(action: .stop, record: record))
+        await events.publish(event(action: .start, record: record))
+        observeContainerExit(for: record.id)
     }
 
     public func update(
@@ -532,11 +546,11 @@ public actor DockerEngine {
                 for: try await selector(for: identifier)
             )
             try? await stateStore?.save(record)
-            await events.publish(EngineEvent(action: .update, containerID: record.id))
+            await events.publish(event(action: .update, record: record))
         }
         if !fixedResources.isEmpty {
             warnings.append(
-                "Ignored \(fixedResources.joined(separator: ", ")): Apple Container VM resources are fixed at create time"
+                "Ignored \(fixedResources.joined(separator: ", ")): VM resources are fixed at create time"
             )
         }
         return DockerContainerUpdateResponse(warnings: warnings)
@@ -557,6 +571,7 @@ public actor DockerEngine {
     public func remove(_ identifier: String, force: Bool) async throws {
         let selector = try await selector(for: identifier)
         let record = try await containers.inspect(selector)
+        exitEventTasks.removeValue(forKey: record.id)?.cancel()
         await deactivatePublishedPorts(for: record.id)
         healthTasks.removeValue(forKey: record.id)?.cancel()
         healthChecks.removeValue(forKey: record.id)
@@ -573,11 +588,46 @@ public actor DockerEngine {
                 try? await stateStore?.save(updated)
             }
         }
-        await events.publish(EngineEvent(action: .destroy, containerID: record.id))
+        await events.publish(event(action: .destroy, record: record))
     }
 
     public func eventStream() async -> AsyncStream<EngineEvent> {
         await events.subscribe()
+    }
+
+    /// Runtime exit is asynchronous relative to Docker's `/start` response.
+    /// Publishing `die` here gives Compose the lifecycle signal it uses for
+    /// `up --abort-on-container-exit`, while explicit `/stop` remains a
+    /// distinct Docker `stop` transition.
+    private func observeContainerExit(for id: ContainerID) {
+        exitEventTasks.removeValue(forKey: id)?.cancel()
+        let containers = containers
+        exitEventTasks[id] = Task { [weak self] in
+            do {
+                _ = try await containers.output(for: .id(id))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.recordContainerExit(id)
+        }
+    }
+
+    private func recordContainerExit(_ id: ContainerID) async {
+        exitEventTasks.removeValue(forKey: id)
+        guard let record = try? await containers.inspect(.id(id)) else { return }
+        await deactivatePublishedPorts(for: id)
+        healthTasks.removeValue(forKey: id)?.cancel()
+        healthStates[id] = ContainerHealthState(status: "none")
+        try? await stateStore?.save(record)
+        await events.publish(event(action: .die, record: record))
+    }
+
+    private func event(action: EngineEventAction, record: ContainerRecord) -> EngineEvent {
+        var attributes = record.labels
+        attributes["name"] = record.name.rawValue
+        attributes["image"] = record.image.rawValue
+        return EngineEvent(action: action, containerID: record.id, attributes: attributes)
     }
 
     public func streamEvents(on connection: HTTPConnection) async -> HTTPResponse? {
@@ -1024,6 +1074,10 @@ public actor DockerEngine {
 
     private func activatePublishedPorts(for id: ContainerID) async throws {
         guard let requests = publishedPortRequests[id], !requests.isEmpty else { return }
+        if await containers.publishesPortsNatively() {
+            activePublishedPorts[id] = requests
+            return
+        }
         guard let endpoint = try await containers.networkEndpoint(for: .id(id)) else {
             throw DockerEngineError.publishedPortsRequireNetworkingDataPlane
         }
@@ -1895,14 +1949,18 @@ private extension HTTPRequest {
     }
 
     func cacheReferences(named name: String) throws -> [String] {
-        guard let rawValue = queryValue(named: name), !rawValue.isEmpty else {
+        guard let rawValue = queryValue(named: name), !rawValue.isEmpty, rawValue != "null" else {
             return []
         }
         guard let data = rawValue.data(using: .utf8),
               let references = try? JSONDecoder().decode([String].self, from: data) else {
             throw DockerBuildAPIError.invalidCacheReference
         }
-        return references
+        // Compose serializes an empty cache entry when no cache exporter is
+        // configured. It has no Docker/BuildKit meaning, so remove only that
+        // sentinel; malformed and NUL-bearing references remain explicit
+        // request errors at `DockerBuildRequest` validation.
+        return references.filter { !$0.isEmpty }
     }
 
     func buildPruneRequest() throws -> BuildKitCachePruneRequest {
@@ -2043,14 +2101,17 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         default:
             return .json(status: 500, value: DockerError("BuildKit build failed"))
         }
-    case BuildKitGuestRuntimeError.invalidCacheFilter(let message):
-        return .json(status: 400, value: DockerError(message))
     case EngineImageStoreError.invalidArchiveURL, EngineImageStoreError.archiveContainsNoImage:
         return .json(status: 500, value: DockerError("BuildKit produced an invalid OCI image archive"))
-    case EngineImageStoreError.archiveContainsRejectedPaths:
-        return .json(status: 400, value: DockerError("BuildKit produced an unsafe OCI image archive"))
+    case EngineImageStoreError.archiveContainsRejectedPaths(let paths):
+        return .json(
+            status: 400,
+            value: DockerError("BuildKit produced an unsafe OCI image archive: " + paths.joined(separator: ", "))
+        )
     case EngineImageStoreError.archiveUnsupportedPlatform:
         return .json(status: 400, value: DockerError("image archive is not linux/arm64"))
+    case EngineImageStoreError.nativeSDKUnavailable:
+        return .json(status: 503, value: DockerError("smolvm native image runtime is unavailable"))
     case DockerEngineError.imageNotFound(let image):
         return .json(status: 404, value: DockerError("No such image: \(image.rawValue)"))
     case DockerEngineError.imageMetadataUnavailable(let image):
@@ -2063,8 +2124,6 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 409, value: DockerError("cannot remove a running container"))
     case EngineContainerManagerError.notRunning:
         return .json(status: 304, value: DockerError("container is not running"))
-    case AppleRuntimeError.invalidCapability(let capability):
-        return .json(status: 400, value: DockerError("invalid capability: " + capability))
     case NetworkManagerError.notFound:
         return .json(status: 404, value: DockerError("network not found"))
     case NetworkManagerError.nameInUse:
@@ -2108,7 +2167,7 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
     case DockerEngineError.fixedResources(let fields):
         return .json(
             status: 400,
-            value: DockerError("Cannot update \(fields.joined(separator: ", ")): Apple Container VM resources are fixed at create time")
+            value: DockerError("Cannot update \(fields.joined(separator: ", ")): VM resources are fixed at create time")
         )
     case DockerEngineError.nothingToUpdate:
         return .json(status: 400, value: DockerError("Nothing to update"))
@@ -2136,6 +2195,20 @@ private func dockerResponse(for error: Error) -> HTTPResponse {
         return .json(status: 400, value: DockerError("invalid published port"))
     case let error as DockerContainerAPIError:
         return .json(status: 400, value: DockerError(error.message))
+    case let error as SmolVMRuntimeError:
+        // Runtime option validation is a client-visible contract failure, not
+        // an Engine fault. Preserve its precise capability name so Docker
+        // clients (notably Compose) can report an actionable create error.
+        return .json(status: 400, value: DockerError(error.localizedDescription))
+    case let error as SmolVMNativeError:
+        switch error {
+        case .unavailable:
+            return .json(status: 503, value: DockerError(error.localizedDescription))
+        case .unsupported:
+            return .json(status: 400, value: DockerError(error.localizedDescription))
+        case .failed:
+            return .json(status: 500, value: DockerError(error.localizedDescription))
+        }
     default:
         return .json(status: 500, value: DockerError("internal engine error"))
     }

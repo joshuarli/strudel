@@ -116,12 +116,16 @@ func containerManagerPersistsAndPreparesRequestedResourcesAndIsolation() async t
     let runtime = TestRuntime(exitCode: 0)
     let manager = EngineContainerManager(runtime: runtime)
     let resources = ContainerResourceConfiguration(memoryInBytes: 536_870_912, cpus: 2)
+    let publishedPorts = [PublishedPort(hostPort: 8080, containerPort: 80)]
+    let nativeImage = ImageReference("/private/strudel/images/build-output.tar")
 
     let record = try await manager.create(
         id: ContainerID("container-resources"),
         name: ContainerName("resources"),
         image: ImageReference("alpine"),
         command: ["sleep", "30"],
+        publishedPorts: publishedPorts,
+        nativeImage: nativeImage,
         mounts: [RuntimeMount.tmpfs(destination: "/run", options: ["size=8m"])],
         resources: resources,
         rootfsReadOnly: true,
@@ -135,10 +139,14 @@ func containerManagerPersistsAndPreparesRequestedResourcesAndIsolation() async t
     )
 
     #expect(record.runtimeConfiguration.resources == resources)
+    #expect(record.runtimeConfiguration.publishedPorts == publishedPorts)
+    #expect(record.runtimeConfiguration.nativeImage == nativeImage)
     #expect(record.runtimeConfiguration.rootfsReadOnly)
     #expect(record.runtimeConfiguration.mounts.first?.kind == .tmpfs)
     let specification = try #require(await runtime.preparedSpecifications.last)
     #expect(specification.resources == resources)
+    #expect(specification.publishedPorts == publishedPorts)
+    #expect(specification.nativeImage == nativeImage)
     #expect(specification.rootfsReadOnly)
     #expect(specification.shmSizeInBytes == 134_217_728)
     #expect(specification.sysctls["net.ipv4.ip_forward"] == "1")
@@ -187,7 +195,7 @@ func containerManagerHonorsOnFailureRetryLimitAndReportsRestarting() async throw
     )
     _ = try await manager.start(.id(id))
 
-    try await Task.sleep(for: .milliseconds(150))
+    try await Task.sleep(nanoseconds: 150_000_000)
     let restarted = try await eventually {
         await runtime.operations.contains(.restart)
     }
@@ -207,7 +215,7 @@ private func eventually(
         if try await condition() {
             return true
         }
-        try? await Task.sleep(for: .milliseconds(5))
+        try? await Task.sleep(nanoseconds: 5_000_000)
     }
     return false
 }
@@ -261,7 +269,7 @@ private actor TestRuntime: Runtime {
         _ = containerID
         operations.append(.wait)
         while waitForever {
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         return ProcessOutput(exitCode: exitCode)
     }

@@ -1,0 +1,8 @@
+# Real-client Compose build smoke. The context is deliberately tiny so it
+# exercises the native BuildKit guest and archive handoff without hiding a
+# lifecycle failure behind a framework-specific image cache.
+services:
+  build-smoke:
+    build:
+      context: ./build-smoke
+    command: ["/bin/sh", "-c", "echo compose-build-ok"]

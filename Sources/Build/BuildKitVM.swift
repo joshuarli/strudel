@@ -88,7 +88,7 @@ public enum BuildKitStateTransitionError: Error, Equatable, Sendable {
 
 public enum BuildKitRuntimeUnavailableReason: String, Codable, Equatable, Sendable {
     /// The repository intentionally has no signed Linux BuildKit guest image
-    /// or Apple VM runtime adapter on hosts where that artifact is unavailable.
+    /// or a smolvm VM runtime adapter on hosts where that artifact is unavailable.
     case linuxBuildKitGuestNotProvisioned
     case hostRuntimeUnavailable
 }
@@ -100,7 +100,7 @@ public enum BuildKitTransportUnavailableReason: String, Codable, Equatable, Send
 
 public enum BuildKitBuildUnavailableReason: String, Codable, Equatable, Sendable {
     /// Retained for hosts that deliberately construct the unavailable test
-    /// adapter instead of the Containerization-backed guest runtime.
+    /// adapter instead of the native smolvm guest runtime.
     case engineBuildIntegrationPending
 }
 

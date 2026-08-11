@@ -84,7 +84,7 @@ public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
 
         let task = Task.detached(priority: .userInitiated) {
             while !Task.isCancelled {
-                let client = unsafe strudel_unix_socket_accept(descriptor)
+                let client = strudel_unix_socket_accept(descriptor)
                 guard client >= 0 else { break }
                 Task.detached(priority: .userInitiated) {
                     await Self.relay(client: client, upstreamPath: upstreamPath.path)
@@ -100,7 +100,7 @@ public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
             throw BuildKitTransportBridgeError.notListening(handle.listeningAt.socketPath)
         }
         listener.task.cancel()
-        _ = unsafe strudel_socket_close(listener.descriptor)
+        _ = strudel_socket_close(listener.descriptor)
         try? FileManager.default.removeItem(at: handle.listeningAt.socketPath.url)
     }
 
@@ -109,7 +109,7 @@ public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
             unsafe strudel_unix_socket_connect(path)
         }
         guard upstream >= 0 else {
-            _ = unsafe strudel_socket_close(client)
+            _ = strudel_socket_close(client)
             return
         }
 
@@ -121,8 +121,8 @@ public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
         }
         _ = await clientToUpstream.value
         _ = await upstreamToClient.value
-        _ = unsafe strudel_socket_close(client)
-        _ = unsafe strudel_socket_close(upstream)
+        _ = strudel_socket_close(client)
+        _ = strudel_socket_close(upstream)
     }
 
     private static func copy(from source: Int32, to destination: Int32) {
@@ -145,7 +145,7 @@ public actor UnixSocketBuildKitTransportBridge: BuildKitTransportBridge {
                 offset += Int(written)
             }
         }
-        _ = unsafe strudel_socket_shutdown(destination, SHUT_WR)
+        _ = strudel_socket_shutdown(destination, SHUT_WR)
     }
 }
 

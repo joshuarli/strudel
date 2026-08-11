@@ -142,6 +142,15 @@ public enum ContainerMountError: Error, Equatable, Sendable {
 /// Engine's persisted NetworkRecord; this value only describes the guest.
 public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
     public let networking: Bool
+    /// Host-to-guest TCP mappings installed by a native runtime at VM creation.
+    /// They are persisted so a daemon restart reconstructs the same Compose
+    /// service publication instead of falling back to an in-process relay.
+    public let publishedPorts: [PublishedPort]
+    /// The image source consumed by the native runtime. It differs from the
+    /// Docker-facing image name only for loaded or locally built archives,
+    /// where smolvm must receive a durable local archive path instead of a tag
+    /// that does not exist in any registry.
+    public let nativeImage: ImageReference?
     public let environment: [String]?
     public let workingDirectory: String?
     public let user: String?
@@ -163,6 +172,8 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
 
     public init(
         networking: Bool = true,
+        publishedPorts: [PublishedPort] = [],
+        nativeImage: ImageReference? = nil,
         environment: [String]? = nil,
         workingDirectory: String? = nil,
         user: String? = nil,
@@ -183,6 +194,8 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
         restartPolicy: ContainerRestartPolicy = ContainerRestartPolicy()
     ) {
         self.networking = networking
+        self.publishedPorts = publishedPorts
+        self.nativeImage = nativeImage
         self.environment = environment
         self.workingDirectory = workingDirectory
         self.user = user
@@ -207,6 +220,8 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             networking: try values.decodeIfPresent(Bool.self, forKey: .networking) ?? true,
+            publishedPorts: try values.decodeIfPresent([PublishedPort].self, forKey: .publishedPorts) ?? [],
+            nativeImage: try values.decodeIfPresent(ImageReference.self, forKey: .nativeImage),
             environment: try values.decodeIfPresent([String].self, forKey: .environment),
             workingDirectory: try values.decodeIfPresent(String.self, forKey: .workingDirectory),
             user: try values.decodeIfPresent(String.self, forKey: .user),
@@ -230,6 +245,8 @@ public struct ContainerRuntimeConfiguration: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case networking
+        case publishedPorts
+        case nativeImage
         case environment
         case workingDirectory
         case user
@@ -283,7 +300,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         runtimeConfiguration: ContainerRuntimeConfiguration = ContainerRuntimeConfiguration(),
         state: ContainerLifecycleState = .created,
-        createdAt: Date = .now,
+        createdAt: Date = Date(),
         startedAt: Date? = nil,
         finishedAt: Date? = nil,
         exitCode: Int32? = nil
@@ -306,7 +323,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         try validateLifecycleMetadata()
     }
 
-    public mutating func markRunning(at date: Date = .now) throws {
+    public mutating func markRunning(at date: Date = Date()) throws {
         guard state == .created || state == .exited || state == .restarting else {
             throw ContainerStateTransitionError.cannotStart(state)
         }
@@ -348,7 +365,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         state = .restarting
     }
 
-    public mutating func markExited(code: Int32, at date: Date = .now) throws {
+    public mutating func markExited(code: Int32, at date: Date = Date()) throws {
         guard state == .running || state == .restarting else {
             throw ContainerStateTransitionError.cannotExit(state)
         }
@@ -357,7 +374,7 @@ public struct ContainerRecord: Codable, Equatable, Sendable {
         exitCode = code
     }
 
-    public mutating func markDead(at date: Date = .now) throws {
+    public mutating func markDead(at date: Date = Date()) throws {
         guard state == .running || state == .restarting else {
             throw ContainerStateTransitionError.cannotExit(state)
         }

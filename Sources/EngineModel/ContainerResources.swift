@@ -2,11 +2,11 @@ import Foundation
 
 /// Resources requested when a Docker container is created.
 ///
-/// Apple Container allocates a separate VM for each container. A missing value
-/// therefore means “use Containerization's default”, while a positive value is
-/// a create-time VM allocation. These values are persisted because a daemon
-/// restart must reconstruct the same native guest rather than silently falling
-/// back to different resources.
+/// smolvm allocates a separate VM for each container. A missing value means
+/// “use smolvm's default”, while a positive value is a create-time VM
+/// allocation. These values are persisted because a daemon restart must
+/// reconstruct the same guest rather than silently falling back to different
+/// resources.
 public struct ContainerResourceConfiguration: Codable, Equatable, Sendable {
     public let memoryInBytes: UInt64?
     public let cpus: Int?

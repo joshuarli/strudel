@@ -13,14 +13,19 @@ let releaseSettings: [SwiftSetting] = [
 
 let package = Package(
     name: "strudel",
-    platforms: [.macOS("26.0")],
+    // smolvm itself supports macOS 11+, while Strudel's Swift concurrency and
+    // Docker API implementation require the macOS 13 standard-library surface.
+    platforms: [.macOS("13.0")],
     products: [
         .library(name: "EngineAPI", targets: ["EngineAPI"]),
         .library(name: "EngineModel", targets: ["EngineModel"]),
         .executable(name: "strudel", targets: ["EngineDaemon"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/apple/containerization.git", from: "0.40.2"),
+        // Native SDK checkout paired with this hard-cutover branch. The SDK
+        // dynamically loads the small smolvm C-ABI library; it does not make
+        // Strudel depend on the smolvm CLI or daemon.
+        .package(path: "../smolvm/sdks/swift"),
     ],
     targets: [
         .executableTarget(
@@ -35,6 +40,7 @@ let package = Package(
                 "Networking",
                 "Volumes",
                 "Build",
+                .product(name: "SmolVMSDK", package: "swift"),
             ],
             path: "Sources/EngineDaemon",
             swiftSettings: swift6Settings + releaseSettings
@@ -54,8 +60,7 @@ let package = Package(
             name: "Runtime",
             dependencies: [
                 "EngineModel",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationOS", package: "containerization"),
+                .product(name: "SmolVMSDK", package: "swift"),
             ],
             path: "Sources/Runtime",
             swiftSettings: swift6Settings + releaseSettings
@@ -64,9 +69,7 @@ let package = Package(
             name: "Images",
             dependencies: [
                 "EngineModel",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationArchive", package: "containerization"),
-                .product(name: "ContainerizationOCI", package: "containerization"),
+                .product(name: "SmolVMSDK", package: "swift"),
             ],
             path: "Sources/Images",
             swiftSettings: swift6Settings + releaseSettings
@@ -82,7 +85,6 @@ let package = Package(
                 "Runtime",
                 "State",
                 "Volumes",
-                .product(name: "ContainerizationArchive", package: "containerization"),
             ],
             path: "Sources/Engine",
             swiftSettings: swift6Settings + releaseSettings
@@ -110,10 +112,7 @@ let package = Package(
             dependencies: [
                 "EngineModel",
                 "StrudelSystem",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationEXT4", package: "containerization"),
-                .product(name: "ContainerizationExtras", package: "containerization"),
-                .product(name: "ContainerizationOS", package: "containerization"),
+                .product(name: "SmolVMSDK", package: "swift"),
             ],
             path: "Sources/Build",
             swiftSettings: swift6Settings + releaseSettings
@@ -166,8 +165,6 @@ let package = Package(
                 "EngineModel",
                 "Images",
                 "Runtime",
-                .product(name: "Containerization", package: "containerization"),
-                .product(name: "ContainerizationArchive", package: "containerization"),
             ],
             path: "Tests/EngineTests",
             swiftSettings: swift6Settings

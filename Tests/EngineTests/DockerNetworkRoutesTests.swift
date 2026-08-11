@@ -1,4 +1,3 @@
-import Containerization
 @testable import Engine
 import EngineAPI
 import EngineModel
@@ -37,7 +36,7 @@ func dockerLogFilteringHonorsStreamsTailTimeWindowsAndTimestamps() throws {
 func dockerNetworkRoutesCreateListInspectAndRemoveBridgeNetwork() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
-        images: EngineImageStore(nativeStore: .default),
+        images: testImageStore(),
         runtime: UnavailableRuntime()
     )
     await DockerEngineRoutes.register(on: router, engine: engine)
@@ -93,7 +92,7 @@ func dockerNetworkRoutesCreateListInspectAndRemoveBridgeNetwork() async throws {
 func dockerNetworkRoutesRejectUnsupportedConfigurationWithoutCreatingNetwork() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
-        images: EngineImageStore(nativeStore: .default),
+        images: testImageStore(),
         runtime: UnavailableRuntime()
     )
     await DockerEngineRoutes.register(on: router, engine: engine)
@@ -120,7 +119,7 @@ func dockerNetworkRoutesRejectUnsupportedConfigurationWithoutCreatingNetwork() a
 func dockerNetworkRoutesPersistIPAMAllocationRangeAndAuxiliaryAddresses() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
-        images: EngineImageStore(nativeStore: .default),
+        images: testImageStore(),
         runtime: UnavailableRuntime()
     )
     await DockerEngineRoutes.register(on: router, engine: engine)
@@ -152,7 +151,7 @@ func dockerNetworkRoutesPersistIPAMAllocationRangeAndAuxiliaryAddresses() async 
 func containerCreateStillRequiresAnExistingImageBeforePublishingPorts() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
-        images: EngineImageStore(nativeStore: .default),
+        images: testImageStore(),
         runtime: UnavailableRuntime()
     )
     await DockerEngineRoutes.register(on: router, engine: engine)
@@ -173,7 +172,7 @@ func containerCreateStillRequiresAnExistingImageBeforePublishingPorts() async th
 func dockerBuildRouteReportsTheMissingBuildKitBackendPrecisely() async throws {
     let router = await EngineRoutes.makeRouter()
     let engine = DockerEngine(
-        images: EngineImageStore(nativeStore: .default),
+        images: testImageStore(),
         runtime: UnavailableRuntime()
     )
     await DockerEngineRoutes.register(on: router, engine: engine)
@@ -188,6 +187,32 @@ func dockerBuildRouteReportsTheMissingBuildKitBackendPrecisely() async throws {
     #expect(response.statusCode == 501)
     let object = try #require(try JSONSerialization.jsonObject(with: response.body) as? [String: Any])
     #expect(object["message"] as? String == "Dockerfile builds require a running BuildKit backend")
+}
+
+@Test
+func dockerBuildRouteIgnoresComposeEmptyCacheSentinels() async throws {
+    let router = await EngineRoutes.makeRouter()
+    let engine = DockerEngine(images: testImageStore(), runtime: UnavailableRuntime())
+    await DockerEngineRoutes.register(on: router, engine: engine)
+
+    let response = await router.respond(
+        to: HTTPRequest(
+            method: .post,
+            path: "/build?t=example:latest&cachefrom=null&cacheto=%5B%22%22%5D",
+            body: Data("tar-context".utf8)
+        )
+    )
+
+    // Parsing reached the deliberately unavailable backend, proving Compose's
+    // empty cache sentinel did not become an invalid cache reference.
+    #expect(response.statusCode == 501)
+}
+
+private func testImageStore() -> EngineImageStore {
+    EngineImageStore(
+        stateRoot: FileManager.default.temporaryDirectory
+            .appendingPathComponent("strudel-network-tests-" + UUID().uuidString, isDirectory: true)
+    )
 }
 
 private struct UnavailableRuntime: Runtime {

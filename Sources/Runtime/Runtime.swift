@@ -7,6 +7,13 @@ public struct RuntimeSpecification: Sendable, Equatable {
     public let command: [String]
     public let io: ContainerIOConfiguration
     public let networking: Bool
+    /// Requested TCP publications. A native runtime may install these as VM
+    /// port maps; legacy runtimes keep using Engine's loopback relay.
+    public let publishedPorts: [PublishedPort]
+    /// An optional native image source. Docker state retains `image` for API
+    /// presentation, while a loaded/build image supplies a local archive path
+    /// here so smolvm never tries to pull its user-facing tag from a registry.
+    public let nativeImage: ImageReference?
     public let hostEntries: [RuntimeHostEntry]
     public let environment: [String]?
     public let workingDirectory: String?
@@ -31,6 +38,8 @@ public struct RuntimeSpecification: Sendable, Equatable {
         command: [String],
         io: ContainerIOConfiguration = ContainerIOConfiguration(),
         networking: Bool = true,
+        publishedPorts: [PublishedPort] = [],
+        nativeImage: ImageReference? = nil,
         hostEntries: [RuntimeHostEntry] = [],
         environment: [String]? = nil,
         workingDirectory: String? = nil,
@@ -54,6 +63,8 @@ public struct RuntimeSpecification: Sendable, Equatable {
         self.command = command
         self.io = io
         self.networking = networking
+        self.publishedPorts = publishedPorts
+        self.nativeImage = nativeImage
         self.hostEntries = hostEntries
         self.environment = environment
         self.workingDirectory = workingDirectory
@@ -134,8 +145,8 @@ public struct RuntimeNetworkEndpoint: Sendable, Equatable {
 }
 
 /// Native counters exposed through Docker's `/containers/{id}/stats` route.
-/// The model deliberately follows counter meaning rather than Containerization
-/// implementation types, keeping the Engine/runtime boundary stable.
+/// The model deliberately follows counter meaning rather than smolvm
+/// implementation details, keeping the Engine/runtime boundary stable.
 public struct RuntimeStatistics: Sendable, Equatable {
     public let process: RuntimeProcessStatistics?
     public let memory: RuntimeMemoryStatistics?
@@ -289,6 +300,9 @@ public protocol Runtime: Sendable {
     func destroy(_ containerID: ContainerID) async throws
     func networkEndpoint(for containerID: ContainerID) async throws -> RuntimeNetworkEndpoint?
     func statistics(for containerID: ContainerID) async throws -> RuntimeStatistics
+    /// Whether the runtime owns host port mappings itself. Engine uses this to
+    /// avoid creating a second listener in front of a smolvm/libkrun mapping.
+    func publishesPortsNatively() async -> Bool
 }
 
 public extension Runtime {
@@ -306,6 +320,8 @@ public extension Runtime {
         _ = containerID
         throw RuntimeError.notImplemented
     }
+
+    func publishesPortsNatively() async -> Bool { false }
 }
 
 public enum RuntimeError: Error, Equatable, Sendable {

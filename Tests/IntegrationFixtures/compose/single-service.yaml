@@ -1,0 +1,7 @@
+# Minimal real-client smoke fixture. It intentionally has no build context or
+# service dependency so failures isolate Docker Compose's Engine lifecycle
+# protocol from the separate BuildKit and shared-network contracts.
+services:
+  smoke:
+    image: alpine:latest
+    command: ["/bin/sh", "-c", "echo compose-ok"]

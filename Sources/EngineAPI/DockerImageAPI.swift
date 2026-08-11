@@ -496,7 +496,7 @@ public struct DockerRegistryAuth: Codable, Equatable, Sendable {
     /// Docker CLI sends an auth header even when no registry credentials exist.
     /// The header is a base64-encoded empty auth config (or an empty `auths`
     /// map), which is materially different from credentials that this runtime
-    /// does not yet forward to Containerization.ImageStore.
+    /// does not yet forward to smolvm's registry credentials.
     public var isAnonymous: Bool {
         guard let data = Data(base64Encoded: encodedValue),
               let object = try? JSONSerialization.jsonObject(with: data),
@@ -649,9 +649,9 @@ public struct DockerImageTagRequest: Codable, Equatable, Sendable {
     }
 
     public func validateForCurrentRuntime() throws {
-        // Containerization.ImageStore performs an atomic reference update for
-        // this operation. Docker's `force` flag therefore does not require a
-        // separate overwrite path at this boundary.
+        // smolvm's tag operation is the single authority for this update.
+        // Docker's `force` flag therefore does not require a separate
+        // overwrite path at this boundary.
     }
 
     private enum CodingKeys: String, CodingKey {

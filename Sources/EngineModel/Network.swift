@@ -162,7 +162,7 @@ public struct NetworkRecord: Codable, Equatable, Sendable {
         reservedAddresses: Set<IPv4Address> = [],
         auxiliaryAddresses: [String: IPv4Address] = [:],
         labels: NetworkLabels = NetworkLabels(),
-        createdAt: Date = .now,
+        createdAt: Date = Date(),
         attachments: [ContainerID: NetworkAttachment] = [:]
     ) throws {
         self.id = id

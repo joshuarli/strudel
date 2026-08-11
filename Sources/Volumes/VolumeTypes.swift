@@ -121,7 +121,7 @@ public struct LocalVolumeRecord: Codable, Equatable, Sendable {
         driver: VolumeDriver = .local,
         mountPath: HostPath,
         labels: VolumeLabels = VolumeLabels(),
-        createdAt: Date = .now
+        createdAt: Date = Date()
     ) {
         self.name = name
         self.driver = driver

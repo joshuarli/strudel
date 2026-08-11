@@ -3,6 +3,7 @@ import Foundation
 public enum EngineEventAction: String, Codable, Sendable {
     case create
     case start
+    case die
     case stop
     case destroy
     case update
@@ -11,11 +12,18 @@ public enum EngineEventAction: String, Codable, Sendable {
 public struct EngineEvent: Encodable, Equatable, Sendable {
     public let action: EngineEventAction
     public let containerID: ContainerID?
+    public let attributes: [String: String]
     public let timestamp: Date
 
-    public init(action: EngineEventAction, containerID: ContainerID? = nil, timestamp: Date = .now) {
+    public init(
+        action: EngineEventAction,
+        containerID: ContainerID? = nil,
+        attributes: [String: String] = [:],
+        timestamp: Date = Date()
+    ) {
         self.action = action
         self.containerID = containerID
+        self.attributes = attributes
         self.timestamp = timestamp
     }
 
@@ -27,7 +35,7 @@ public struct EngineEvent: Encodable, Equatable, Sendable {
         try values.encode(action.rawValue, forKey: .action)
         if let containerID {
             try values.encode(
-                DockerEventActor(id: containerID.rawValue),
+                DockerEventActor(id: containerID.rawValue, attributes: attributes),
                 forKey: .actor
             )
         }
@@ -49,8 +57,10 @@ public struct EngineEvent: Encodable, Equatable, Sendable {
 
 private struct DockerEventActor: Encodable, Sendable {
     let id: String
+    let attributes: [String: String]
 
     enum CodingKeys: String, CodingKey {
         case id = "ID"
+        case attributes = "Attributes"
     }
 }

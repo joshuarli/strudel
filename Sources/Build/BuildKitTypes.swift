@@ -382,7 +382,9 @@ public struct BuildKitConfiguration: Codable, Equatable, Sendable {
     public let architecture: BuildKitGuestArchitecture
     public let image: ImageReference
 
-    public static let defaultImage = ImageReference("docker.io/moby/buildkit:rootless")
+    /// The guest is already isolated by a dedicated microVM, so use BuildKit's
+    /// standard daemon image instead of nesting a rootless runtime inside it.
+    public static let defaultImage = ImageReference("docker.io/moby/buildkit:latest")
 
     public init(
         identifier: BuildKitVMIdentifier,
@@ -531,24 +533,25 @@ public struct BuildKitBuildRequest: Equatable, Sendable {
     }
 }
 
-/// A build result is deliberately a file-backed OCI archive. The Engine can
-/// stream/import it into its native OCI image store without putting the image
-/// contents into a Swift `Data` value.
+/// A build result is deliberately a file-backed Docker image archive. The
+/// Engine imports it without placing image bytes in a Swift `Data` value, and
+/// smolvm can subsequently consume that same durable archive as a local image
+/// source rather than pulling the build tag from a registry.
 public struct BuildKitBuildResult: Equatable, Sendable {
     public let image: ImageReference
-    public let ociArchive: URL
+    public let imageArchive: URL
 
-    public init(image: ImageReference, ociArchive: URL) throws {
-        guard ociArchive.isFileURL,
-              ociArchive.host == nil,
-              ociArchive.query == nil,
-              ociArchive.fragment == nil,
-              ociArchive.path.hasPrefix("/"),
-              !ociArchive.path.contains("\0") else {
+    public init(image: ImageReference, imageArchive: URL) throws {
+        guard imageArchive.isFileURL,
+              imageArchive.host == nil,
+              imageArchive.query == nil,
+              imageArchive.fragment == nil,
+              imageArchive.path.hasPrefix("/"),
+              !imageArchive.path.contains("\0") else {
             throw BuildKitBuildRequestError.outputIsNotAFileURL
         }
         self.image = image.canonicalDockerReference()
-        self.ociArchive = ociArchive
+        self.imageArchive = imageArchive
     }
 }
 

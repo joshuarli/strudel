@@ -55,9 +55,11 @@ func dockerContainerCreateDecodesComposeEnvironmentMountNetworkAndHealthContract
                 "NetworkMode": "project_default"
               },
               "NetworkingConfig": {
-                "project_default": {
-                  "Aliases": ["db"],
-                  "IPAMConfig": {"IPv4Address": "10.88.0.4"}
+                "EndpointsConfig": {
+                  "project_default": {
+                    "Aliases": ["db"],
+                    "IPAMConfig": {"IPv4Address": "10.88.0.4"}
+                  }
                 }
               },
               "Healthcheck": {
@@ -81,7 +83,17 @@ func dockerContainerCreateDecodesComposeEnvironmentMountNetworkAndHealthContract
 }
 
 @Test
-func dockerContainerCreatePreservesAppleResourceAndIsolationRequests() throws {
+func dockerContainerCreateAcceptsBuildxNullEndpointConfiguration() throws {
+    let request = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data("{\"Image\":\"moby/buildkit\",\"NetworkingConfig\":{\"EndpointsConfig\":null}}".utf8)
+    )
+
+    #expect(request.networkingConfig.isEmpty)
+}
+
+@Test
+func dockerContainerCreatePreservesRuntimeResourceAndIsolationRequests() throws {
     let request = try JSONDecoder().decode(
         DockerContainerCreateRequest.self,
         from: Data(
@@ -122,6 +134,54 @@ func dockerContainerCreatePreservesAppleResourceAndIsolationRequests() throws {
     #expect(request.hostConfiguration.initProcess)
     #expect(request.hostConfiguration.tmpfs["/run"] == "rw,noexec,size=8m")
     #expect(request.hostConfiguration.extraHosts == ["host.test:10.0.0.4"])
+}
+
+@Test
+func dockerContainerCreateTreatsExplicitDockerDefaultSharedMemoryAsNonCustom() throws {
+    let composeDefault = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data("{\"Image\":\"alpine\",\"HostConfig\":{\"ShmSize\":67108864}}".utf8)
+    )
+    let custom = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data("{\"Image\":\"alpine\",\"HostConfig\":{\"ShmSize\":134217728}}".utf8)
+    )
+
+    // Compose serializes Docker's default even where the Compose file does
+    // not request `shm_size`; it must not become a runtime customization.
+    #expect(composeDefault.hostConfiguration.shmSizeBytes == DockerHostConfiguration.defaultSharedMemorySizeBytes)
+    #expect(composeDefault.hostConfiguration.customSharedMemorySizeInBytes == nil)
+    #expect(custom.hostConfiguration.customSharedMemorySizeInBytes == 134217728)
+}
+
+@Test
+func dockerContainerCreateTreatsEmptyImageDefaultFieldsAsUnspecified() throws {
+    let request = try JSONDecoder().decode(
+        DockerContainerCreateRequest.self,
+        from: Data("{\"Image\":\"alpine\",\"WorkingDir\":\"\",\"User\":\"\",\"Hostname\":\"\"}".utf8)
+    )
+
+    #expect(request.workingDirectory == nil)
+    #expect(request.user == nil)
+    #expect(request.hostname == nil)
+}
+
+@Test
+func dockerContainerEventCarriesComposeLabelsInActorAttributes() throws {
+    let event = EngineEvent(
+        action: .die,
+        containerID: ContainerID("container-id"),
+        attributes: ["com.docker.compose.project": "demo", "name": "demo-app-1"]
+    )
+    let object = try #require(
+        try JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any]
+    )
+    let actor = try #require(object["Actor"] as? [String: Any])
+    let attributes = try #require(actor["Attributes"] as? [String: String])
+
+    #expect(object["status"] as? String == "die")
+    #expect(attributes["com.docker.compose.project"] == "demo")
+    #expect(attributes["name"] == "demo-app-1")
 }
 
 @Test(arguments: [

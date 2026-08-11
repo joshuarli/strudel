@@ -117,7 +117,7 @@ public enum ContainerPathError: Error, Equatable, Sendable {
     case escapesRoot
 }
 
-/// A bind mount request ready for translation to Apple's filesystem-sharing
+/// A bind mount request ready for translation to the runtime's filesystem-sharing
 /// primitive. Construction validates representation; `validateSource()` is an
 /// explicit existence check used immediately before a container is prepared.
 public struct BindMount: Codable, Sendable, Equatable {

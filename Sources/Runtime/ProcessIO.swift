@@ -10,7 +10,7 @@ public struct ProcessOutputChunk: Sendable, Equatable {
     public let data: Data
     public let timestamp: Date
 
-    public init(stream: ProcessOutputStream, data: Data, timestamp: Date = .now) {
+    public init(stream: ProcessOutputStream, data: Data, timestamp: Date = Date()) {
         self.stream = stream
         self.data = data
         self.timestamp = timestamp

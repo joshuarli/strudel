@@ -3,8 +3,8 @@ import Foundation
 
 /// Authoritative named-volume state and local-driver storage coordination.
 ///
-/// The manager owns Docker identities and the durable catalog. Apple
-/// Containerization integration should consume `NamedVolumeMount` and
+/// The manager owns Docker identities and the durable catalog. Runtime
+/// integration should consume `NamedVolumeMount` and
 /// `BindMount` from this boundary; it must not derive host paths itself.
 public actor VolumeManager {
     public let rootURL: URL

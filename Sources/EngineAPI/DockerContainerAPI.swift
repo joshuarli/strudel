@@ -46,10 +46,13 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
         command = try values.decodeIfPresent([String].self, forKey: .command)
         entrypoint = try values.decodeIfPresent([String].self, forKey: .entrypoint)
         environment = try values.decodeIfPresent([String].self, forKey: .environment)
-        workingDirectory = try values.decodeIfPresent(String.self, forKey: .workingDirectory)
-        user = try values.decodeIfPresent(String.self, forKey: .user)
-        hostname = try values.decodeIfPresent(String.self, forKey: .hostname)
-        networkingConfig = try values.decodeIfPresent([String: DockerNetworkEndpointConfiguration].self, forKey: .networkingConfig) ?? [:]
+        workingDirectory = try values.decodeIfPresent(String.self, forKey: .workingDirectory).flatMap { $0.isEmpty ? nil : $0 }
+        // Compose serializes empty strings for image-default settings. Docker
+        // defines an empty User/Hostname as "do not override the image", so
+        // normalize those sentinels before runtime capability validation.
+        user = try values.decodeIfPresent(String.self, forKey: .user).flatMap { $0.isEmpty ? nil : $0 }
+        hostname = try values.decodeIfPresent(String.self, forKey: .hostname).flatMap { $0.isEmpty ? nil : $0 }
+        networkingConfig = try values.decodeIfPresent(DockerNetworkingConfiguration.self, forKey: .networkingConfig)?.endpoints ?? [:]
         healthcheck = try values.decodeIfPresent(DockerHealthcheck.self, forKey: .healthcheck)
         tty = try values.decodeIfPresent(Bool.self, forKey: .tty) ?? false
         openStdin = try values.decodeIfPresent(Bool.self, forKey: .openStdin) ?? false
@@ -63,6 +66,22 @@ public struct DockerContainerCreateRequest: Decodable, Sendable {
 
     public func validateForCurrentRuntime() throws {
         try hostConfiguration.validateForCurrentRuntime()
+    }
+}
+
+/// Docker wraps endpoint definitions inside `NetworkingConfig.EndpointsConfig`.
+/// An explicit JSON `null` means no endpoint override, which Buildx uses for
+/// its own bootstrap container.
+public struct DockerNetworkingConfiguration: Decodable, Sendable {
+    public let endpoints: [String: DockerNetworkEndpointConfiguration]
+
+    enum CodingKeys: String, CodingKey {
+        case endpoints = "EndpointsConfig"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        endpoints = try values.decodeIfPresent([String: DockerNetworkEndpointConfiguration].self, forKey: .endpoints) ?? [:]
     }
 }
 
@@ -245,9 +264,16 @@ private struct DockerEndpointIPAMConfiguration: Decodable, Sendable {
 }
 
 /// The subset of Docker's host configuration that Strudel can either apply or
-/// validate. Fields which Apple Container cannot change are retained here so a
+/// validate. Fields which the runtime cannot change are retained here so a
 /// non-default request receives a Docker error instead of being ignored.
 public struct DockerHostConfiguration: Decodable, Sendable {
+    /// Docker clients, including Compose, often send the daemon's 64 MiB
+    /// default explicitly. It is an observation of Docker's default, not a
+    /// request to alter the guest's shared-memory mount. Keep raw
+    /// `shmSizeBytes` for API fidelity and expose this separate boundary value
+    /// for runtimes that only need to reject an actual customization.
+    public static let defaultSharedMemorySizeBytes: Int64 = 64 * 1024 * 1024
+
     public let networkMode: String?
     public let publishedPorts: [PublishedPort]
     public let binds: [String]
@@ -275,6 +301,20 @@ public struct DockerHostConfiguration: Decodable, Sendable {
     public let extraHosts: [String]
     public let logConfiguration: DockerLogConfiguration
     public let restartPolicy: DockerRestartPolicy
+
+    /// A non-default shared-memory request. `nil` means the client omitted
+    /// the option, requested zero, or repeated Docker's standard 64 MiB
+    /// default.
+    public var customSharedMemorySizeInBytes: UInt64? {
+        guard
+            let shmSizeBytes,
+            shmSizeBytes > 0,
+            shmSizeBytes != Self.defaultSharedMemorySizeBytes
+        else {
+            return nil
+        }
+        return UInt64(shmSizeBytes)
+    }
 
     enum CodingKeys: String, CodingKey {
         case networkMode = "NetworkMode"
@@ -946,7 +986,7 @@ public struct DockerContainerConfig: Encodable, Sendable {
 }
 
 /// The stable subset of Docker's stats wire contract backed by native
-/// Containerization counters. Zero-valued fields are intentional: Docker
+/// smolvm counters. Zero-valued fields are intentional: Docker
 /// clients expect the surrounding schema even when a guest omits a category.
 public struct DockerContainerStats: Encodable, Sendable, Equatable {
     public let read: String
