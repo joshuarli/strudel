@@ -1,13 +1,9 @@
-import EngineAPI
-import Engine
 import EngineModel
-import Build
 import Images
 import Runtime
 import SmolVMSDK
-import State
-import Volumes
 import Darwin
+import Dispatch
 import Foundation
 
 @main
@@ -34,13 +30,12 @@ struct EngineDaemon {
 
         let socketPath = commandLineSocketPath()
         if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-h") {
-            print("strudel — Docker-compatible engine for Apple Silicon macOS")
-            print("Usage: strudel [--socket PATH] --smolvm-library PATH --smolvm-libs PATH --smolvm-agent-rootfs PATH --smolvm-boot-helper PATH [--state-dir PATH]")
+            print("strudel — Docker host VM for Apple Silicon macOS")
+            print("Usage: strudel [--socket PATH] [--compose-root PATH] [--publish-port HOST:GUEST] --smolvm-library PATH --smolvm-libs PATH --smolvm-agent-rootfs PATH --smolvm-boot-helper PATH [--state-dir PATH]")
             print("       strudel spike --smolvm-library PATH --smolvm-libs PATH --smolvm-agent-rootfs PATH --smolvm-boot-helper PATH [--state-dir PATH]")
             return
         }
 
-        let router = await EngineRoutes.makeRouter()
         let arguments = Array(CommandLine.arguments.dropFirst())
         let stateRoot = optionValue(named: "--state-dir", in: arguments).map(URL.init(fileURLWithPath:))
             ?? FileManager.default.homeDirectoryForCurrentUser
@@ -49,52 +44,27 @@ struct EngineDaemon {
             arguments: arguments,
             stateRoot: stateRoot
         ))
-        let runtime = SmolRuntime(bridge: SmolVMEmbeddedBridge(runtime: nativeRuntime))
-        let images = EngineImageStore(
-            stateRoot: stateRoot.appendingPathComponent("images", isDirectory: true),
-            nativeRuntime: nativeRuntime
-        )
-        let stateStore = StateStore(rootURL: stateRoot)
-        let volumes = VolumeManager(rootURL: stateRoot.appendingPathComponent("volumes", isDirectory: true))
-        let buildKitStateRoot = stateRoot.appendingPathComponent("buildkit", isDirectory: true)
-        let buildKitSocket = try BuildKitSocketPath(
-            path: buildKitStateRoot.appendingPathComponent("public.sock").path
-        )
-        let buildKitStateDirectory = try BuildKitStateDirectory(directory: buildKitStateRoot)
-        let buildKitConfiguration: BuildKitConfiguration
-        if let persisted = try? await stateStore.loadBuildKitConfiguration() {
-            buildKitConfiguration = persisted
-        } else {
-            buildKitConfiguration = BuildKitConfiguration(
-                identifier: try BuildKitVMIdentifier("strudel-buildkit"),
-                publicSocket: buildKitSocket,
-                stateDirectory: buildKitStateDirectory
+        let dockerHost = DockerHostVM(
+            runtime: SmolVMDockerHostMachineRuntime(runtime: nativeRuntime),
+            configuration: try DockerHostConfiguration(
+                stateDirectory: stateRoot.appendingPathComponent("docker-host", isDirectory: true),
+                socketPath: socketPath,
+                composeRoot: optionValue(named: "--compose-root", in: arguments).map(URL.init(fileURLWithPath:)),
+                publishedPorts: try publishedPorts(in: arguments)
             )
-        }
-        try await stateStore.saveBuildKitConfiguration(buildKitConfiguration)
-        try FileManager.default.createDirectory(
-            at: buildKitConfiguration.publicSocket.url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
         )
-        let buildKit = try BuildKitManager(
-            configuration: buildKitConfiguration,
-            runtime: SmolVMBuildKitGuestRuntime(
-                provider: SmolVMNativeBuildKitGuestProvider(runtime: nativeRuntime)
-            ),
-            bridge: UnixSocketBuildKitTransportBridge()
-        )
-        let engine = DockerEngine(
-            images: images,
-            runtime: runtime,
-            volumes: volumes,
-            buildKit: buildKit,
-            stateStore: stateStore
-        )
-        try await engine.recover()
-        await DockerEngineRoutes.register(on: router, engine: engine)
-        let server = HTTPServer(socketPath: socketPath, router: router)
-        print("strudel listening on \(socketPath.path)")
-        try await server.run()
+        let endpoint = try await dockerHost.start()
+        print("strudel Docker host ready at \(endpoint.path)")
+        print("export DOCKER_HOST=unix://\(endpoint.path)")
+
+        // The embedded runtime owns a persistent guest VM. Keep this process
+        // alive so its native library and vsock bridge remain loaded. On a
+        // normal termination, stop through the guest agent rather than letting
+        // the boot helper's parent-death watcher kill the VM: the agent syncs
+        // the persistent storage disk before libkrun exits.
+        let termination = TerminationSignalRelay()
+        await termination.wait()
+        try await dockerHost.stop()
     }
 
     private static func commandLineSocketPath() -> URL {
@@ -164,11 +134,87 @@ struct EngineDaemon {
         }
         return arguments[index + 1]
     }
+
+    private static func publishedPorts(in arguments: [String]) throws -> [SmolVMPortMapping] {
+        var ports: [SmolVMPortMapping] = []
+        var hostPorts = Set<UInt16>()
+        var index = 0
+        while index < arguments.count {
+            defer { index += 1 }
+            guard arguments[index] == "--publish-port" else { continue }
+            guard index + 1 < arguments.count else {
+                throw RuntimeSpikeError.missingRequiredOption("--publish-port HOST:GUEST")
+            }
+            let value = arguments[index + 1]
+            let components = value.split(separator: ":", omittingEmptySubsequences: false)
+            guard components.count == 2,
+                  let host = UInt16(components[0]), host > 0,
+                  let guest = UInt16(components[1]), guest > 0,
+                  hostPorts.insert(host).inserted else {
+                throw RuntimeSpikeError.invalidPublishedPort(value)
+            }
+            ports.append(SmolVMPortMapping(host: host, guest: guest))
+            index += 1
+        }
+        return ports
+    }
+}
+
+/// Converts the normal terminal signals into one async shutdown event. Signal
+/// handlers are installed only after the VM is running so the boot helper and
+/// its guest retain their normal signal dispositions.
+private final class TerminationSignalRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private let sources: [DispatchSourceSignal]
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var fired = false
+
+    init() {
+        let signals: [Int32] = [SIGINT, SIGTERM]
+        for signalNumber in signals {
+            signal(signalNumber, SIG_IGN)
+        }
+        self.sources = signals.map {
+            DispatchSource.makeSignalSource(signal: $0, queue: .main)
+        }
+        for source in sources {
+            source.setEventHandler { [weak self] in
+                self?.finish()
+            }
+        }
+    }
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            let alreadyFired = lock.withLock { () -> Bool in
+                if fired { return true }
+                self.continuation = continuation
+                return false
+            }
+            if alreadyFired {
+                continuation.resume()
+            } else {
+                sources.forEach { $0.resume() }
+            }
+        }
+    }
+
+    private func finish() {
+        let continuation = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+            guard !fired else { return nil }
+            fired = true
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        sources.forEach { $0.cancel() }
+        continuation?.resume()
+    }
 }
 
 private enum RuntimeSpikeError: Error, LocalizedError {
     case missingRequiredOption(String)
     case nonZeroExit(Int32)
+    case invalidPublishedPort(String)
 
     var errorDescription: String? {
         switch self {
@@ -176,6 +222,8 @@ private enum RuntimeSpikeError: Error, LocalizedError {
             "strudel requires \(option) PATH"
         case .nonZeroExit(let exitCode):
             "runtime spike process exited with status \(exitCode)"
+        case .invalidPublishedPort(let value):
+            "--publish-port must be a unique non-zero HOST:GUEST pair, got \(value)"
         }
     }
 }

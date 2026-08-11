@@ -141,7 +141,11 @@ let package = Package(
         ),
         .testTarget(
             name: "RuntimeTests",
-            dependencies: ["Runtime", "EngineModel"],
+            dependencies: [
+                "Runtime",
+                "EngineModel",
+                .product(name: "SmolVMSDK", package: "swift"),
+            ],
             path: "Tests/RuntimeTests",
             swiftSettings: swift6Settings
         ),

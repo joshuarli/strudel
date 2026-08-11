@@ -1,0 +1,58 @@
+# End-to-end Compose contract for a Docker Engine running in a smolvm guest.
+#
+# The two services exercise the host/guest bridge and Compose's own
+# multi-service network semantics:
+#
+#   * Dockerfile build through the guest daemon and its BuildKit backend;
+#   * a host bind resolved by Compose to an absolute path visible in the guest;
+#   * a named volume whose data survives daemon/container restart;
+#   * a fixed macOS-loopback TCP publication through the VM boundary; and
+#   * service-name DNS and HTTP over Docker's in-guest bridge network; and
+#   * create/start/restart/stop/remove lifecycle transitions over a forwarded
+#     Unix socket.
+#
+# Override SMOLVM_COMPOSE_PORT when running this fixture in parallel with
+# another daemon (for example: SMOLVM_COMPOSE_PORT=18081).
+services:
+  compatibility:
+    build:
+      context: ./smolvm-compatibility
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        test "$(cat /mnt/bind/bind-marker)" = "bind-ok"
+        if [ ! -f /var/lib/strudel/marker ]; then
+          printf 'volume-ok\n' >/var/lib/strudel/marker
+        fi
+        exec httpd -f -p 8080 -h /srv
+    ports:
+      # smolvm owns the macOS loopback listener. Docker must accept packets on
+      # the guest NIC because smolvm forwards them through virtio-net.
+      - "${SMOLVM_COMPOSE_PORT:-18080}:8080"
+    volumes:
+      - type: bind
+        source: ${SMOLVM_COMPOSE_BIND_SOURCE:-./smolvm-compatibility/bind-data}
+        target: /mnt/bind
+        read_only: true
+      - type: volume
+        source: smolvm-compatibility-data
+        target: /var/lib/strudel
+
+  resolver:
+    image: alpine:latest
+    depends_on:
+      - compatibility
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        attempt=0
+        until wget -qO- http://compatibility:8080/ | grep -qx 'smolvm-compose-ok'; do
+          attempt=$$((attempt + 1))
+          test "$${attempt}" -lt 30
+          sleep 1
+        done
+
+volumes:
+  smolvm-compatibility-data:
